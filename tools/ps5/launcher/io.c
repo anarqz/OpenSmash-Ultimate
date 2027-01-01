@@ -398,7 +398,7 @@ PyObject *smash_mod_view(PyObject *, PyObject *);
 PyObject *smash_mod_image(PyObject *, PyObject *);
 #include "../../../runtime/ps5/live_skins.h"
 #include "../../../runtime/ps5/mod_rules.h"
-#include "../../../runtime/ps5/net_mods.h"
+#include "../../../runtime/net_mods.h"
 static int scan_net_mod(PyObject *entry, PyObject *walk, SsuNetMod *mod) {
     PyObject *root;
     if (!PyArg_ParseTuple(entry, "Us", &root, &mod->name)) return 0;

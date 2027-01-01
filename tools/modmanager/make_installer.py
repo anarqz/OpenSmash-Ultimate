@@ -26,7 +26,7 @@ import mods  # noqa: E402
 import packs  # noqa: E402
 
 # the mod manager's files, from the port's folder
-PAYLOAD = ["tools/mods.py", "tools/prc.py", "tools/msbt.py",
+PAYLOAD = ["tools/mods.py", "tools/prc.py", "tools/msbt.py", "tools/stage_mods.py",
            "tools/modmanager/server.py", "tools/modmanager/packs.py", "tools/modmanager/arc_mods.py",
            "tools/modmanager/install_mods.py", "tools/modmanager/make_installer.py", "tools/modmanager/code_fixes.py",
            "tools/mac/ModsShell.swift", "tools/mac/build_mods_app.sh",

@@ -107,7 +107,7 @@ typedef int SOCKET;
 #include "net.h"
 #include "net_maxping.h"
 #include "net_ping.h"   /* (NetPingHist, net_ping_own and net_ping_theirs: the pings shown are each one's own part) */
-#include "ps5/net_mods.h"
+#include "net_mods.h"
 #if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
 #include "mod_switch.h"
 #endif
