@@ -141,9 +141,12 @@ int menu_lobby_refused(void)
     if (!net_sign_in_first(why, sizeof why))
         return 0;
     if (!ui_locale_initialized) ui_locale_load(display_ini_path());
-    /* (the lobby's own words below, where they are not these) */
-    snprintf(t, sizeof t, "%s%s%s", ui_text("Sign in to OpenSmash in the launcher to play online."), strncmp(why, "sign in to OpenSmash", 20) ? "\n" : "",
-             strncmp(why, "sign in to OpenSmash", 20) ? why : "");
+    /* (the lobby's own words below, where they are not these. SmashMP: a lobby Infinity Launcher names is Infinity's) */
+    char named[256];
+    const char *ours = net_region_override(named, sizeof named) ? ui_text("Sign in to Infinity in Infinity Launcher to play online.")
+                                                                : ui_text("Sign in to OpenSmash in the launcher to play online.");
+    int same = !_strnicmp(why, "sign in to OpenSmash", 20) || !_strnicmp(why, "sign in to Infinity", 19);
+    snprintf(t, sizeof t, "%s%s%s", ours, same ? "" : "\n", same ? "" : why);
     toast_for(t, 12000);
     fprintf(stderr, "[net] said on screen: not signed in (%s)\n", why);
     return 1;
@@ -914,7 +917,7 @@ static void mods_rows(int fresh)
     if (nmenu_mods == MENU_MODS)
         add(R_NONE, K_INFO, W_NONE, "More mods", "The first ones only: the launcher lists them all.");
     else if (!nmenu_mods)
-        add(R_NONE, K_INFO, W_NONE, "No mod installed", "Mods are installed with the launcher (OpenSmash.exe) or the Mods app.");
+        add(R_NONE, K_INFO, W_NONE, "No mod installed", "Mods are installed with the Mods app.");
 }
 
 /* A mod's (or the code patches') switch turned (dir: either way: it flips). */

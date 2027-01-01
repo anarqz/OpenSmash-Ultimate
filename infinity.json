@@ -1,0 +1,1351 @@
+{
+  "format": 1,
+  "stage": "beta",
+  "channel": "official",
+  "name": "Super Smash Bros. Ultimate",
+  "short_name": "Smash Ultimate",
+  "about": "Everyone is here, now natively on your PC. OpenSmash rebuilds Super Smash Bros. Ultimate into a program made for your computer, with no emulator.",
+  "credits": "SmashMP, built on OpenSmash",
+  "mastery": true,
+  "tile_seed": "#2",
+  "accent": "#ff3b30",
+  "group_icons": {
+    "Display": "monitor",
+    "Graphics": "eye",
+    "Sound": "volume",
+    "Online": "globe",
+    "Save": "trophy",
+    "Game": "gamepad",
+    "Controls": "gamepad"
+  },
+  "accepted_repos": [
+    "anarqz/OpenSmash-Ultimate",
+    "InfinityMP/OpenSmash-Ultimate"
+  ],
+  "known_repos": [
+    "OpenSmash-Ultimate/OpenSmash-Ultimate"
+  ],
+  "protocol": "recomplauncher",
+  "launch_adapter": "opensmash",
+  "prepare_env": {
+    "OPENSMASH_RELEASE_TAG": "v{version}",
+    "SSBU_DISCORD": "0"
+  },
+  "start_in": "{install}",
+  "proof": [
+    "tools/recomplauncher_prepare.ps1",
+    "tools/install_opensmash.ps1"
+  ],
+  "disk_bytes": 64424509440,
+  "memory_bytes": 17179869184,
+  "setup_minutes": 45,
+  "update_minutes": 1,
+  "update_rebuilds": true,
+  "options": {
+    "config": [
+      {
+        "id": "complete_save",
+        "format": "word",
+        "file": [
+          {
+            "path": "{install}/config/complete_save.txt"
+          }
+        ]
+      },
+      {
+        "id": "unlock_fighters",
+        "format": "word",
+        "file": [
+          {
+            "path": "{install}/config/unlock_fighters.txt"
+          }
+        ]
+      }
+    ],
+    "groups": [
+      {
+        "id": "Save"
+      }
+    ],
+    "settings": [
+      {
+        "id": "complete_save",
+        "in": "complete_save",
+        "group": "Save",
+        "label": "Unlock everything",
+        "help": "The base game's fighters, songs, challenges and Mii outfits. The game makes your save the first time you play: everything is unlocked from the second time on. What is unlocked already stays when you turn this off.",
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "complete_save": "off"
+            }
+          },
+          {
+            "label": "On",
+            "set": {
+              "complete_save": "on"
+            }
+          }
+        ],
+        "defaults": {
+          "complete_save": "on"
+        }
+      },
+      {
+        "id": "unlock_fighters",
+        "in": "unlock_fighters",
+        "group": "Save",
+        "label": "Unlock the fighters",
+        "help": "Only the base game's fighters, when Unlock everything is off.",
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "unlock_fighters": "off"
+            }
+          },
+          {
+            "label": "On",
+            "set": {
+              "unlock_fighters": "on"
+            }
+          }
+        ],
+        "defaults": {
+          "unlock_fighters": "on"
+        },
+        "when": {
+          "complete_save": "off"
+        }
+      }
+    ]
+  },
+  "recomp": {
+    "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+    "format": 1,
+    "name": "OpenSmash-Ultimate",
+    "repo": "anarqz/OpenSmash-Ultimate",
+    "inputs": [
+      {
+        "id": "game",
+        "label": "Super Smash Bros. Ultimate: a folder with the game (.xci, .nsp, .nsz or .nca), its 13.0.5 update and any DLC (.nsp or .nsz)",
+        "role": "game",
+        "formats": [
+          {
+            "type": "folder"
+          }
+        ],
+        "check": {
+          "ids": [
+            "01006A800016E000"
+          ]
+        }
+      },
+      {
+        "id": "prodkeys",
+        "label": "Your Switch's prod.keys",
+        "role": "key",
+        "shared": "switch.prod-keys"
+      },
+      {
+        "id": "titlekeys",
+        "label": "Your Switch's title.keys",
+        "role": "key",
+        "formats": [
+          {
+            "type": "file",
+            "extensions": [
+              "keys"
+            ]
+          }
+        ]
+      }
+    ],
+    "prepare": {
+      "program": [
+        "recomplauncher-prepare.cmd",
+        "recomplauncher-prepare.sh"
+      ],
+      "label": "Build OpenSmash from your copy of the game (about 40-45 minutes the first time)",
+      "args": [
+        "-Game",
+        "{input:game}",
+        "-ProdKeys",
+        "{input:prodkeys}",
+        "-TitleKeys",
+        "{input:titlekeys}"
+      ],
+      "options": [
+        {
+          "id": "msvc_license",
+          "label": "Download Microsoft's C runtime and Windows SDK for the compiler (accept Microsoft's license terms)",
+          "note": "Needed to build the game unless Visual Studio with C++ and Clang tools is installed.",
+          "args": [
+            "-AcceptLicense"
+          ],
+          "os": [
+            "windows"
+          ],
+          "license": {
+            "name": "Microsoft Visual Studio Build Tools license terms",
+            "url": "https://visualstudio.microsoft.com/license-terms/"
+          },
+          "required": true
+        },
+        {
+          "id": "hdr",
+          "label": "Install HewDraw Remix (HDR), the gameplay overhaul: about 1.4 GB more",
+          "note": "Then choose it in the game's settings: Game > Play mode.",
+          "args": [
+            "-Hdr"
+          ],
+          "default": false
+        }
+      ],
+      "done": [
+        "{install}/build/infinity_ready.txt",
+        "{install}/dump/modules/romfs.cfg"
+      ],
+      "keeps_copy": true
+    },
+    "start": {
+      "program": [
+        "build/ssbu.exe",
+        "play-infinity.sh"
+      ],
+      "args": [
+        "dump/modules",
+        "--status",
+        "30",
+        "--online"
+      ],
+      "env": {
+        "SSBU_DISCORD": "0",
+        "SSBU_MASTERY_PRESENCE": "0",
+        "SSBU_NET_RELAY": "off"
+      }
+    },
+    "saves": [
+      "{install}/save",
+      "{install}/miis"
+    ],
+    "folders": {
+      "saves": [
+        {
+          "path": "{install}/save"
+        }
+      ],
+      "logs": [
+        {
+          "path": "{install}/build"
+        }
+      ]
+    },
+    "actions": [
+      {
+        "id": "logs",
+        "label": "Open the logs folder",
+        "open": "logs"
+      }
+    ],
+    "system": {
+      "windows": {
+        "version": "10",
+        "graphics": {
+          "vulkan": "1.3",
+          "d3d11": "11.0"
+        }
+      },
+      "linux": {
+        "graphics": {
+          "vulkan": "1.3"
+        }
+      }
+    },
+    "config": [
+      {
+        "id": "main",
+        "format": "ini",
+        "file": [
+          {
+            "path": "{install}/config/display.ini"
+          }
+        ]
+      },
+      {
+        "id": "pads",
+        "format": "ini",
+        "file": [
+          {
+            "path": "{install}/config/controllers.ini"
+          }
+        ]
+      },
+      {
+        "id": "online_network",
+        "format": "word",
+        "file": [
+          {
+            "path": "{install}/config/online_network.txt"
+          }
+        ]
+      },
+      {
+        "id": "server_region",
+        "format": "word",
+        "file": [
+          {
+            "path": "{install}/config/server_region.txt"
+          }
+        ]
+      },
+      {
+        "id": "online_rooms_relay",
+        "format": "word",
+        "file": [
+          {
+            "path": "{install}/config/online_rooms_relay.txt"
+          }
+        ]
+      },
+      {
+        "id": "online_max_ping",
+        "format": "word",
+        "file": [
+          {
+            "path": "{install}/config/online_max_ping.txt"
+          }
+        ]
+      },
+      {
+        "id": "online_delay",
+        "format": "word",
+        "file": [
+          {
+            "path": "{install}/config/online_delay.txt"
+          }
+        ]
+      },
+      {
+        "id": "play_mode",
+        "format": "word",
+        "file": [
+          {
+            "path": "{install}/config/play_mode.txt"
+          }
+        ]
+      }
+    ],
+    "groups": [
+      {
+        "id": "Game"
+      },
+      {
+        "id": "Display"
+      },
+      {
+        "id": "Graphics"
+      },
+      {
+        "id": "Sound"
+      },
+      {
+        "id": "Controls"
+      },
+      {
+        "id": "Online"
+      }
+    ],
+    "settings": [
+      {
+        "id": "play_mode",
+        "in": "play_mode",
+        "group": "Game",
+        "label": "Play mode",
+        "help": "HewDraw Remix (HDR) changes every fighter, and plays online only with other HDR players. It needs Install HewDraw Remix, ticked when the game is set up.",
+        "choices": [
+          {
+            "label": "Your mods",
+            "set": {
+              "play_mode": "play"
+            }
+          },
+          {
+            "label": "HewDraw Remix",
+            "set": {
+              "play_mode": "hdr"
+            }
+          }
+        ],
+        "defaults": {
+          "play_mode": "play"
+        }
+      },
+      {
+        "id": "language",
+        "group": "Game",
+        "label": "Game language",
+        "choices": [
+          {
+            "label": "System language",
+            "set": {
+              "language": "auto"
+            }
+          },
+          {
+            "label": "Japanese",
+            "set": {
+              "language": "ja"
+            }
+          },
+          {
+            "label": "English (US)",
+            "set": {
+              "language": "en-US"
+            }
+          },
+          {
+            "label": "English (UK)",
+            "set": {
+              "language": "en-GB"
+            }
+          },
+          {
+            "label": "French",
+            "set": {
+              "language": "fr"
+            }
+          },
+          {
+            "label": "French (Canada)",
+            "set": {
+              "language": "fr-CA"
+            }
+          },
+          {
+            "label": "German",
+            "set": {
+              "language": "de"
+            }
+          },
+          {
+            "label": "Italian",
+            "set": {
+              "language": "it"
+            }
+          },
+          {
+            "label": "Spanish (Spain)",
+            "set": {
+              "language": "es"
+            }
+          },
+          {
+            "label": "Spanish (Latin America)",
+            "set": {
+              "language": "es-419"
+            }
+          },
+          {
+            "label": "Chinese (Simplified)",
+            "set": {
+              "language": "zh-Hans"
+            }
+          },
+          {
+            "label": "Chinese (Traditional)",
+            "set": {
+              "language": "zh-Hant"
+            }
+          },
+          {
+            "label": "Korean",
+            "set": {
+              "language": "ko"
+            }
+          },
+          {
+            "label": "Dutch",
+            "set": {
+              "language": "nl"
+            }
+          },
+          {
+            "label": "Russian",
+            "set": {
+              "language": "ru"
+            }
+          }
+        ],
+        "defaults": {
+          "language": "auto"
+        }
+      },
+      {
+        "id": "ui_language",
+        "group": "Game",
+        "label": "Interface language",
+        "help": "The settings menu (Esc) and the game's own messages.",
+        "choices": [
+          {
+            "label": "System language",
+            "set": {
+              "ui_language": "auto"
+            }
+          },
+          {
+            "label": "English",
+            "set": {
+              "ui_language": "en"
+            }
+          },
+          {
+            "label": "Japanese",
+            "set": {
+              "ui_language": "ja"
+            }
+          },
+          {
+            "label": "French",
+            "set": {
+              "ui_language": "fr"
+            }
+          },
+          {
+            "label": "German",
+            "set": {
+              "ui_language": "de"
+            }
+          },
+          {
+            "label": "Spanish",
+            "set": {
+              "ui_language": "es"
+            }
+          },
+          {
+            "label": "Korean",
+            "set": {
+              "ui_language": "ko"
+            }
+          },
+          {
+            "label": "Chinese (Simplified)",
+            "set": {
+              "ui_language": "zh-CN"
+            }
+          }
+        ],
+        "defaults": {
+          "ui_language": "auto"
+        }
+      },
+      {
+        "id": "window",
+        "group": "Display",
+        "label": "Window",
+        "choices": [
+          {
+            "label": "Window",
+            "set": {
+              "window": "windowed"
+            }
+          },
+          {
+            "label": "Borderless",
+            "set": {
+              "window": "borderless"
+            }
+          },
+          {
+            "label": "Full screen",
+            "set": {
+              "window": "fullscreen"
+            }
+          }
+        ],
+        "defaults": {
+          "window": "windowed"
+        },
+        "help": "F11 switches while playing."
+      },
+      {
+        "id": "window_size",
+        "group": "Display",
+        "label": "Window size",
+        "choices": [
+          {
+            "label": "1280 × 720",
+            "set": {
+              "width": "1280",
+              "height": "720"
+            }
+          },
+          {
+            "label": "1600 × 900",
+            "set": {
+              "width": "1600",
+              "height": "900"
+            }
+          },
+          {
+            "label": "1920 × 1080",
+            "set": {
+              "width": "1920",
+              "height": "1080"
+            }
+          },
+          {
+            "label": "2560 × 1440",
+            "set": {
+              "width": "2560",
+              "height": "1440"
+            }
+          },
+          {
+            "label": "3840 × 2160",
+            "set": {
+              "width": "3840",
+              "height": "2160"
+            }
+          }
+        ],
+        "defaults": {
+          "width": "1280",
+          "height": "720"
+        }
+      },
+      {
+        "id": "pacing",
+        "group": "Display",
+        "label": "Frame pacing",
+        "help": "Steady 60 suits any monitor. With G-Sync or FreeSync each frame is shown the moment it is ready.",
+        "choices": [
+          {
+            "label": "Steady 60",
+            "set": {
+              "pacing": "clock"
+            }
+          },
+          {
+            "label": "G-Sync or FreeSync monitor",
+            "set": {
+              "pacing": "vrr"
+            }
+          },
+          {
+            "label": "Follow the monitor",
+            "set": {
+              "pacing": "display"
+            }
+          }
+        ],
+        "defaults": {
+          "pacing": "clock"
+        }
+      },
+      {
+        "id": "frame_rate",
+        "group": "Display",
+        "label": "Frame rate",
+        "help": "Above 60, frames between the game's own are made by Motion.",
+        "choices": [
+          {
+            "label": "60",
+            "set": {
+              "frame_rate": "60"
+            }
+          },
+          {
+            "label": "120",
+            "set": {
+              "frame_rate": "120"
+            }
+          },
+          {
+            "label": "240",
+            "set": {
+              "frame_rate": "240"
+            }
+          }
+        ],
+        "defaults": {
+          "frame_rate": "60"
+        },
+        "advanced": true
+      },
+      {
+        "id": "motion",
+        "group": "Display",
+        "label": "Motion",
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "motion": "off"
+            }
+          },
+          {
+            "label": "Interpolate",
+            "set": {
+              "motion": "interpolate"
+            }
+          },
+          {
+            "label": "Extrapolate",
+            "set": {
+              "motion": "extrapolate"
+            }
+          }
+        ],
+        "defaults": {
+          "motion": "off"
+        },
+        "advanced": true
+      },
+      {
+        "id": "overlay",
+        "group": "Display",
+        "label": "Show FPS",
+        "help": "F1 shows or hides it while playing.",
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "overlay": "0"
+            }
+          },
+          {
+            "label": "On",
+            "set": {
+              "overlay": "1"
+            }
+          },
+          {
+            "label": "With details",
+            "set": {
+              "overlay": "2"
+            }
+          }
+        ],
+        "defaults": {
+          "overlay": "0"
+        }
+      },
+      {
+        "id": "hide_cursor",
+        "group": "Display",
+        "label": "Hide mouse cursor",
+        "choices": [
+          {
+            "label": "When idle",
+            "set": {
+              "hide_cursor": "1"
+            }
+          },
+          {
+            "label": "Never",
+            "set": {
+              "hide_cursor": "0"
+            }
+          }
+        ],
+        "defaults": {
+          "hide_cursor": "1"
+        }
+      },
+      {
+        "id": "render_scale",
+        "group": "Graphics",
+        "label": "Render scale",
+        "help": "How many pixels the game draws. 1x is 1920 × 1080, the game's own; higher is sharper and asks more of the graphics card.",
+        "choices": [
+          {
+            "label": "1x",
+            "set": {
+              "render_scale": "1"
+            }
+          },
+          {
+            "label": "As big as the window",
+            "set": {
+              "render_scale": "auto"
+            }
+          },
+          {
+            "label": "1.5x",
+            "set": {
+              "render_scale": "1.5"
+            }
+          },
+          {
+            "label": "2x",
+            "set": {
+              "render_scale": "2"
+            }
+          },
+          {
+            "label": "3x",
+            "set": {
+              "render_scale": "3"
+            }
+          }
+        ],
+        "defaults": {
+          "render_scale": "1"
+        }
+      },
+      {
+        "id": "aspect",
+        "group": "Graphics",
+        "label": "Aspect ratio",
+        "help": "A wider picture shows more at the sides. Online matches are always at 16:9.",
+        "choices": [
+          {
+            "label": "16:9",
+            "set": {
+              "aspect": "16:9"
+            }
+          },
+          {
+            "label": "The monitor's",
+            "set": {
+              "aspect": "auto"
+            }
+          },
+          {
+            "label": "21:9",
+            "set": {
+              "aspect": "21:9"
+            }
+          },
+          {
+            "label": "32:9",
+            "set": {
+              "aspect": "32:9"
+            }
+          }
+        ],
+        "defaults": {
+          "aspect": "16:9"
+        }
+      },
+      {
+        "id": "renderer",
+        "group": "Graphics",
+        "label": "Renderer",
+        "choices": [
+          {
+            "label": "Automatic",
+            "set": {
+              "renderer": "auto"
+            }
+          },
+          {
+            "label": "Vulkan",
+            "set": {
+              "renderer": "vulkan"
+            }
+          },
+          {
+            "label": "Direct3D 11",
+            "set": {
+              "renderer": "direct3d11"
+            }
+          }
+        ],
+        "defaults": {
+          "renderer": "auto"
+        }
+      },
+      {
+        "id": "gpu",
+        "group": "Graphics",
+        "label": "Graphics card",
+        "choices": [
+          {
+            "label": "Automatic (the fastest)",
+            "set": {
+              "gpu": "auto"
+            }
+          },
+          {
+            "label": "WARP (no card, slow)",
+            "set": {
+              "gpu": "warp"
+            }
+          }
+        ],
+        "defaults": {
+          "gpu": "auto"
+        },
+        "advanced": true
+      },
+      {
+        "id": "volume",
+        "group": "Sound",
+        "label": "Volume",
+        "slider": {
+          "key": "volume",
+          "min": 0,
+          "max": 100,
+          "step": 5,
+          "format": "%d"
+        },
+        "defaults": {
+          "volume": "100"
+        }
+      },
+      {
+        "id": "keyboard_player",
+        "in": "pads",
+        "group": "Controls",
+        "label": "Keyboard player",
+        "choices": [
+          {
+            "label": "Player 1",
+            "set": {
+              "general/keyboard_player": "1"
+            }
+          },
+          {
+            "label": "Player 2",
+            "set": {
+              "general/keyboard_player": "2"
+            }
+          },
+          {
+            "label": "Player 3",
+            "set": {
+              "general/keyboard_player": "3"
+            }
+          },
+          {
+            "label": "Player 4",
+            "set": {
+              "general/keyboard_player": "4"
+            }
+          },
+          {
+            "label": "Player 5",
+            "set": {
+              "general/keyboard_player": "5"
+            }
+          },
+          {
+            "label": "Player 6",
+            "set": {
+              "general/keyboard_player": "6"
+            }
+          },
+          {
+            "label": "Player 7",
+            "set": {
+              "general/keyboard_player": "7"
+            }
+          },
+          {
+            "label": "Player 8",
+            "set": {
+              "general/keyboard_player": "8"
+            }
+          },
+          {
+            "label": "None",
+            "set": {
+              "general/keyboard_player": "0"
+            }
+          }
+        ],
+        "defaults": {
+          "general/keyboard_player": "1"
+        }
+      },
+      {
+        "id": "background",
+        "in": "pads",
+        "group": "Controls",
+        "label": "Controllers in background",
+        "help": "The controllers still play while another window has the focus.",
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "general/background": "0"
+            }
+          },
+          {
+            "label": "On",
+            "set": {
+              "general/background": "1"
+            }
+          }
+        ],
+        "defaults": {
+          "general/background": "1"
+        }
+      },
+      {
+        "id": "online_network",
+        "in": "online_network",
+        "group": "Online",
+        "label": "Play online on",
+        "help": "Infinity: InfinityMP's server, signed in with your Infinity account. OpenSmash's servers: signed in with an OpenSmash account.",
+        "choices": [
+          {
+            "label": "Infinity",
+            "set": {
+              "online_network": "infinity"
+            }
+          },
+          {
+            "label": "OpenSmash's servers",
+            "set": {
+              "online_network": "opensmash"
+            }
+          },
+          {
+            "label": "Offline",
+            "set": {
+              "online_network": "offline"
+            }
+          }
+        ],
+        "defaults": {
+          "online_network": "infinity"
+        }
+      },
+      {
+        "id": "server_region",
+        "in": "server_region",
+        "group": "Online",
+        "label": "Server region",
+        "help": "Players on another region are not listed.",
+        "choices": [
+          {
+            "label": "Automatic (the closest)",
+            "set": {
+              "server_region": "auto"
+            }
+          },
+          {
+            "label": "Europe",
+            "set": {
+              "server_region": "eu"
+            }
+          },
+          {
+            "label": "North America East",
+            "set": {
+              "server_region": "na-east"
+            }
+          },
+          {
+            "label": "South America",
+            "set": {
+              "server_region": "sa"
+            }
+          }
+        ],
+        "defaults": {
+          "server_region": "auto"
+        },
+        "when": {
+          "online_network": "opensmash"
+        }
+      },
+      {
+        "id": "rooms_relay",
+        "in": "online_rooms_relay",
+        "group": "Online",
+        "label": "Always use the relay",
+        "help": "Off: less delay in rooms and arenas, but other players can see your IP address.",
+        "choices": [
+          {
+            "label": "On",
+            "set": {
+              "online_rooms_relay": "on"
+            }
+          },
+          {
+            "label": "Off",
+            "set": {
+              "online_rooms_relay": "off"
+            }
+          }
+        ],
+        "defaults": {
+          "online_rooms_relay": "on"
+        },
+        "when": {
+          "online_network": "opensmash"
+        }
+      },
+      {
+        "id": "max_ping",
+        "in": "online_max_ping",
+        "group": "Online",
+        "label": "Max ping in Quickplay",
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "online_max_ping": "off"
+            }
+          },
+          {
+            "label": "25 ms",
+            "set": {
+              "online_max_ping": "25"
+            }
+          },
+          {
+            "label": "50 ms",
+            "set": {
+              "online_max_ping": "50"
+            }
+          },
+          {
+            "label": "75 ms",
+            "set": {
+              "online_max_ping": "75"
+            }
+          },
+          {
+            "label": "100 ms",
+            "set": {
+              "online_max_ping": "100"
+            }
+          },
+          {
+            "label": "125 ms",
+            "set": {
+              "online_max_ping": "125"
+            }
+          },
+          {
+            "label": "150 ms",
+            "set": {
+              "online_max_ping": "150"
+            }
+          },
+          {
+            "label": "175 ms",
+            "set": {
+              "online_max_ping": "175"
+            }
+          },
+          {
+            "label": "200 ms",
+            "set": {
+              "online_max_ping": "200"
+            }
+          }
+        ],
+        "defaults": {
+          "online_max_ping": "off"
+        },
+        "when": {
+          "online_network": "opensmash"
+        }
+      },
+      {
+        "id": "online_delay",
+        "in": "online_delay",
+        "group": "Online",
+        "label": "Input delay",
+        "help": "Only without rollback. With rollback on, the delay is automatic.",
+        "choices": [
+          {
+            "label": "Automatic",
+            "set": {
+              "online_delay": "auto"
+            }
+          },
+          {
+            "label": "0 frames",
+            "set": {
+              "online_delay": "0"
+            }
+          },
+          {
+            "label": "1 frame",
+            "set": {
+              "online_delay": "1"
+            }
+          },
+          {
+            "label": "2 frames",
+            "set": {
+              "online_delay": "2"
+            }
+          },
+          {
+            "label": "3 frames",
+            "set": {
+              "online_delay": "3"
+            }
+          },
+          {
+            "label": "4 frames",
+            "set": {
+              "online_delay": "4"
+            }
+          },
+          {
+            "label": "5 frames",
+            "set": {
+              "online_delay": "5"
+            }
+          },
+          {
+            "label": "6 frames",
+            "set": {
+              "online_delay": "6"
+            }
+          },
+          {
+            "label": "7 frames",
+            "set": {
+              "online_delay": "7"
+            }
+          },
+          {
+            "label": "8 frames",
+            "set": {
+              "online_delay": "8"
+            }
+          },
+          {
+            "label": "9 frames",
+            "set": {
+              "online_delay": "9"
+            }
+          },
+          {
+            "label": "10 frames",
+            "set": {
+              "online_delay": "10"
+            }
+          },
+          {
+            "label": "11 frames",
+            "set": {
+              "online_delay": "11"
+            }
+          },
+          {
+            "label": "12 frames",
+            "set": {
+              "online_delay": "12"
+            }
+          },
+          {
+            "label": "13 frames",
+            "set": {
+              "online_delay": "13"
+            }
+          },
+          {
+            "label": "14 frames",
+            "set": {
+              "online_delay": "14"
+            }
+          },
+          {
+            "label": "15 frames",
+            "set": {
+              "online_delay": "15"
+            }
+          },
+          {
+            "label": "16 frames",
+            "set": {
+              "online_delay": "16"
+            }
+          },
+          {
+            "label": "17 frames",
+            "set": {
+              "online_delay": "17"
+            }
+          },
+          {
+            "label": "18 frames",
+            "set": {
+              "online_delay": "18"
+            }
+          },
+          {
+            "label": "19 frames",
+            "set": {
+              "online_delay": "19"
+            }
+          },
+          {
+            "label": "20 frames",
+            "set": {
+              "online_delay": "20"
+            }
+          },
+          {
+            "label": "21 frames",
+            "set": {
+              "online_delay": "21"
+            }
+          },
+          {
+            "label": "22 frames",
+            "set": {
+              "online_delay": "22"
+            }
+          },
+          {
+            "label": "23 frames",
+            "set": {
+              "online_delay": "23"
+            }
+          },
+          {
+            "label": "24 frames",
+            "set": {
+              "online_delay": "24"
+            }
+          },
+          {
+            "label": "25 frames",
+            "set": {
+              "online_delay": "25"
+            }
+          }
+        ],
+        "defaults": {
+          "online_delay": "auto"
+        }
+      },
+      {
+        "id": "net_ping",
+        "group": "Online",
+        "label": "Show the ping in online fights",
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "net_ping": "0"
+            }
+          },
+          {
+            "label": "On",
+            "set": {
+              "net_ping": "1"
+            }
+          }
+        ],
+        "defaults": {
+          "net_ping": "1"
+        }
+      }
+    ]
+  }
+}

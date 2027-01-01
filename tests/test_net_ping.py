@@ -173,20 +173,14 @@ class NetPingWiring(unittest.TestCase):
         self.assertIn('badge_own = badge_n ? net_server_ping() : -1;', ovl)
         self.assertIn('peers[i].name, peer_state(&peers[i], t, st, 1));', relay)
 
-    def test_launchers(self):
-        """The Online page of both launchers has the row; it writes display.ini's net_ping, default 1 as the game's."""
-        self.assertIn('("display.ini", "", "net_ping", "1")', read('OpenSmash.Launcher/SettingDefaults.cs'))
-        catalog = read('OpenSmash.Launcher/SettingCatalog.cs')   # (both launchers' rows: tests/test_setting_catalog.py)
-        self.assertRegex(catalog, r'new\(\) \{ Key = "net_ping", Tab = "Online",')
-        self.assertNotRegex(catalog, r'Key = "net_ping",[^\n]*In = ')   # (in both launchers)
-        for rel in ('OpenSmash.Launcher/LauncherForm.cs', 'OpenSmash.Avalonia/Visuals/SettingsDefinitions.cs'):
-            text = read(rel)
-            self.assertIn('Rows("Online")', text, rel)
-            lists = re.findall(r'foreach \(string key in new\[\] \{([^}]*)\}\)', text)
-            display_lists = [l for l in lists if '"overlay"' in l]
-            self.assertEqual(len(display_lists), 2, rel)   # (read and written with display.ini's other keys)
-            for l in display_lists:
-                self.assertIn('"net_ping"', l, rel)
+    def test_launcher(self):
+        """(SmashMP) Infinity Launcher's Online group has the row (infinity.json); it writes display.ini's net_ping,
+        default 1 as the game's."""
+        import json
+        row = next(s for s in json.loads(read('infinity.json'))['recomp']['settings'] if s['id'] == 'net_ping')
+        self.assertEqual((row['group'], row['in'] if 'in' in row else 'display'), ('Online', 'display'))
+        self.assertEqual(row['defaults'], {'net_ping': '1'})
+        self.assertEqual({c['set']['net_ping'] for c in row['choices']}, {'0', '1'})
 
 if __name__ == '__main__':
     unittest.main()

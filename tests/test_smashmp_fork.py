@@ -39,9 +39,19 @@ class SmashMPFork(unittest.TestCase):
         self.assertIn('SSBU_ONLINE_TICKET_FILE', read('runtime/net_discord_core.c'))   # (its ticket, renewed while playing)
 
     def test_messages_point_at_infinity_launcher(self):
-        self.assertIn('INFINITY_LAUNCHER', read('runtime/net_relay.c'))
-        for rel in ('runtime/host.c', 'tools/install_opensmash.ps1', 'tools/build_game.py'):
-            self.assertNotRegex(read(rel), r'(?i)run OpenSmash\.exe again', rel)
+        # (the no-ticket words follow the network: Infinity's lobby, which the launcher names, or OpenSmash's)
+        relay = read('runtime/net_relay.c')
+        self.assertIn('start the game from Infinity Launcher, signed in to your Infinity account', relay)
+        self.assertIn('sign in to OpenSmash in Infinity Launcher', relay)
+        self.assertIn('Sign in to Infinity in Infinity Launcher to play online.', read('runtime/gpu_menu.c'))
+        told = re.compile(r'(?i)OpenSmash\.exe again|(?<!could not )start OpenSmash\.exe|OpenSmash\.exe goes on|\(OpenSmash\.exe\)|'
+                          r'Double-click "OpenSmash\.exe"|in the OpenSmash launcher and show')
+        for p in sorted([*(ROOT / 'tools').rglob('*'), *(ROOT / 'runtime').glob('*')]):
+            if p.suffix not in ('.py', '.ps1', '.c', '.h', '.bat') or 'generated' in p.name:
+                continue
+            for n, line in enumerate(p.read_text(encoding='utf-8', errors='replace').splitlines(), 1):
+                if told.search(line) and not line.lstrip().startswith(('#', '//', '*', '/*', '<#', 'REM ')):
+                    self.fail(f'{p.relative_to(ROOT)}:{n} sends players to OpenSmash.exe: {line.strip()}')
 
 
 if __name__ == '__main__':

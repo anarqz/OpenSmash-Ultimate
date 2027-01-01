@@ -18,6 +18,10 @@ The prod.keys and title.keys files the player picked for this game in RecompLaun
 .PARAMETER AcceptLicense
 The player ticked Microsoft's license terms for the C runtime and Windows SDK in RecompLauncher (the compiler download
 needs them; RecompLauncher never ticks it for the player).
+.PARAMETER Hdr
+The player ticked "Install HewDraw Remix" in Infinity Launcher: after the build, the HDR release OpenSmash pins is
+downloaded (or updated) and made ready, so the game's Play mode setting can start it (tools\os_mods.py hdr-*). A failure
+there is said and the setup still succeeds: the game plays without HDR.
 .PARAMETER DryRun
 Say what would run, run nothing (tests).
 
@@ -30,8 +34,8 @@ without its value.
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 
-$Game = ''; $ProdKeys = ''; $TitleKeys = ''; $AcceptLicense = $false; $DryRun = $false
-$flags = @('-Game', '-ProdKeys', '-TitleKeys', '-AcceptLicense', '-DryRun')
+$Game = ''; $ProdKeys = ''; $TitleKeys = ''; $AcceptLicense = $false; $Hdr = $false; $DryRun = $false
+$flags = @('-Game', '-ProdKeys', '-TitleKeys', '-AcceptLicense', '-Hdr', '-DryRun')
 for ($i = 0; $i -lt $args.Count; $i++) {
     $arg = [string]$args[$i]
     # (a flag's value, unless the launcher left it out: then the next is a flag, or there is none)
@@ -42,6 +46,7 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         '-ProdKeys' { if ($null -ne $value) { $ProdKeys = $value; $i++ } }
         '-TitleKeys' { if ($null -ne $value) { $TitleKeys = $value; $i++ } }
         '-AcceptLicense' { $AcceptLicense = $true }
+        '-Hdr' { $Hdr = $true }
         '-DryRun' { $DryRun = $true }
         default { [Console]::Error.WriteLine("recomplauncher_prepare.ps1: unknown argument $arg"); exit 2 }
     }
@@ -116,6 +121,24 @@ if ($code -ne 0) {
 if (-not $DryRun) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ready) | Out-Null
     [IO.File]::WriteAllText($ready, (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') + "`n")
+}
+
+function Get-SetupPython {
+    <# The Python the install set up (as runtime/hle_mod_switch.c finds it): deps\python, the venv, build\python_path.txt. #>
+    foreach ($p in @('deps\python\python.exe', 'deps\venv\Scripts\python.exe')) {
+        $full = Join-Path $Root $p
+        if (Test-Path -LiteralPath $full -PathType Leaf) { return $full }
+    }
+    $said = Join-Path $Root 'build\python_path.txt'
+    if (Test-Path -LiteralPath $said -PathType Leaf) { $first = (Get-Content -LiteralPath $said -TotalCount 1).Trim(); if ($first) { return $first } }
+    return 'python'
+}
+
+if ($Hdr -and -not $DryRun) {
+    # (SmashMP: HewDraw Remix for the game's Play mode setting; tools\hdr_setup.py says how it went, and the setup
+    # succeeds either way)
+    Say 0.995 'Installing HewDraw Remix'
+    & (Get-SetupPython) (Join-Path $Root 'tools\hdr_setup.py') 2>&1 | ForEach-Object { [Console]::Error.WriteLine([string]$_) }
 }
 Say 1 $(if ($nothing) { 'Already built' } else { 'Done' })
 exit 0

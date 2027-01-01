@@ -137,20 +137,17 @@ class MaxPingWiring(unittest.TestCase):
         self.assertEqual(ovl.count('if (srch) search_draw((float)w);'), 2)
 
     def test_setting(self):
-        """One file, one list, one default: the game's menu and both launchers."""
-        header, defaults, catalog = read('runtime/net_maxping.h'), read('OpenSmash.Launcher/SettingDefaults.cs'), read('OpenSmash.Launcher/SettingCatalog.cs')
+        """One file, one list, one default: the game's menu and (SmashMP) Infinity Launcher's row (infinity.json)."""
+        import json
+        header = read('runtime/net_maxping.h')
         step, top = (int(re.search(r'#define MAX_PING_%s (\d+)' % n, header).group(1)) for n in ('STEP', 'TOP'))
-        self.assertIn(f'MaxPingStep = {step}, MaxPingTop = {top};', defaults)
-        self.assertIn('("online_max_ping.txt", "", "", "off")', defaults)
-        self.assertRegex(catalog, r'new\(\) \{ Key = "max_ping", Tab = "Online",')
         menu = read('runtime/gpu_menu.c')
         self.assertIn('settings_line_write(config_path(CONFIG_ONLINE_MAX_PING), most ? v : "off");', menu)
-        label = re.search(r'Key = "max_ping"[^\n]*GameLabel = "([^"]+)"', catalog).group(1)
-        self.assertIn(f'add(R_NET_MAX_PING, K_CHOICE, W_NOW, "{label}",', menu)
-        for rel in ('OpenSmash.Launcher/LauncherForm.cs', 'OpenSmash.Avalonia/Visuals/SettingsDefinitions.cs'):
-            text = read(rel)
-            self.assertIn('"online_max_ping.txt"), _iniValues.GetValueOrDefault("max_ping"', text, rel)
-            self.assertIn('SettingDefaults.MaxPing(', text, rel)
+        row = next(s for s in json.loads(read('infinity.json'))['recomp']['settings'] if s['id'] == 'max_ping')
+        self.assertEqual(row['defaults'], {'online_max_ping': 'off'})
+        self.assertEqual([c['set']['online_max_ping'] for c in row['choices']],
+                         ['off'] + [str(ms) for ms in range(step, top + 1, step)])
+        self.assertIn(f'add(R_NET_MAX_PING, K_CHOICE, W_NOW, "{row["label"]}",', menu)
 
 
 if __name__ == '__main__':

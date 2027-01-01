@@ -2182,6 +2182,7 @@
     "Use that folder": "그 폴더 사용",
     "OpenSmash goes into {0}.": "OpenSmash는 {0}에 들어갑니다.",
     "The online pass was refused: this PC's date and time are wrong. Set them, then retry.": "온라인 패스가 거부되었습니다. 이 PC의 날짜와 시간이 잘못되었습니다. 맞춘 다음 다시 시도하세요.",
-    "The online pass was refused. Check this PC's date and time, then retry; if it happens again, sign in again.": "온라인 패스가 거부되었습니다. 이 PC의 날짜와 시간을 확인한 뒤 다시 시도하고, 또 발생하면 다시 로그인하세요."
+    "The online pass was refused. Check this PC's date and time, then retry; if it happens again, sign in again.": "온라인 패스가 거부되었습니다. 이 PC의 날짜와 시간을 확인한 뒤 다시 시도하고, 또 발생하면 다시 로그인하세요.",
+    "Sign in to Infinity in Infinity Launcher to play online.": "온라인으로 플레이하려면 Infinity Launcher에서 Infinity에 로그인하세요."
   }
 }

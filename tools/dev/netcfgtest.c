@@ -66,6 +66,13 @@ static const Case CASES[] = {
     {"SSBU_NET_RELAY=na (the macOS / Linux launchers pass the file's word, #259)", "na\n", "SSBU_NET_RELAY=na", "--online", NET_OFFICIAL_LOBBY, "smash"},
     {"SSBU_NET_RELAY=auto", "auto\n", "SSBU_NET_RELAY=auto", "--online", NET_OFFICIAL_LOBBY, "smash"},
     {"SSBU_NET_RELAY wins", "auto\n", "SSBU_NET_RELAY=127.0.0.1:39420", "--online", "127.0.0.1:39420", "smash"},
+    /* (SmashMP: the launcher names the official lobby; the file's code for it - HDR's queue, a private code - stays) */
+    {"SSBU_NET_RELAY=auto keeps the file's code for the official lobby", NET_OFFICIAL_LOBBY " hdr2\n", "SSBU_NET_RELAY=auto", "--online", NET_OFFICIAL_LOBBY, "hdr2"},
+    {"SSBU_NET_RELAY=auto takes no code of another server", "smash.example:39421 friends\n", "SSBU_NET_RELAY=auto", "--online", NET_OFFICIAL_LOBBY, "smash"},
+    /* (SmashMP: Infinity Launcher's start - its lobby named twice - with the file's codes; HDR's region queues are one there) */
+    {"Infinity: an HDR region queue is one code", NA_LOBBY " hdr1\n", "SSBU_OFFICIAL_LOBBY=lobby.example:39421;SSBU_NET_RELAY=lobby.example:39421", "--online", "lobby.example:39421", "hdr"},
+    {"Infinity: a private code stays", NET_OFFICIAL_LOBBY " friends\n", "SSBU_OFFICIAL_LOBBY=lobby.example:39421;SSBU_NET_RELAY=lobby.example:39421", "--online", "lobby.example:39421", "friends"},
+    {"Infinity: always through the relay, whatever online_rooms_relay.txt says", "auto\n", "SSBU_OFFICIAL_LOBBY=lobby.example:39421;SSBU_NET_RELAY=lobby.example:39421", "--online", "lobby.example:39421", "smash", .direct = 0, .relay_file = "off\n"},
     {"SSBU_NET_RELAY=off wins", "auto\n", "SSBU_NET_RELAY=off", "--online", NULL, "smash"},
     {"hosting a private room: no lobby", "auto\n", "SSBU_NET_HOST=1", "--online", NULL, "smash", .direct = 1},
     {"lan in the file: a private room found on this network, no lobby", "lan\n", NULL, "--online", NULL, "smash", .direct = 1},
@@ -129,6 +136,17 @@ static int child(int argc, char **argv) {
     return 0;
 }
 
+/* NAME=value[;NAME=value...]: set (on) or cleared */
+static void set_env(const char *list, int on) {
+    char all[256];
+    snprintf(all, sizeof all, "%s", list);
+    for (char *one = strtok(all, ";"); one; one = strtok(NULL, ";")) {
+        char *eq = strchr(one, '=');
+        *eq = 0;
+        SetEnvironmentVariableA(one, on ? eq + 1 : NULL);
+    }
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--child")) return child(argc, argv);
@@ -174,7 +192,8 @@ int main(int argc, char **argv) {
         }
         SetEnvironmentVariableA("SSBU_REGION_TEST_PINGS", t->pings ? t->pings : PINGS);
         char *eq = NULL;
-        if (t->env) { snprintf(env, sizeof env, "%s", t->env); eq = strchr(env, '='); *eq = 0; SetEnvironmentVariableA(env, eq + 1); }
+        (void)eq;
+        if (t->env) set_env(t->env, 1);   /* ("A=x;B=y": several) */
         snprintf(cmd, sizeof cmd, "\"%s\" --child %s", exe, t->args);
         STARTUPINFOA si = {sizeof si};
         PROCESS_INFORMATION pi;
@@ -185,7 +204,7 @@ int main(int argc, char **argv) {
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
         }
-        if (t->env) SetEnvironmentVariableA(env, NULL);
+        if (t->env) set_env(t->env, 0);
         char got_address[300] = "", got_room[64] = "", got_direct[16] = "";
         snprintf(file, sizeof file, "%s\\result.txt", dir);
         FILE *f = fopen(file, "rb");
@@ -201,6 +220,7 @@ int main(int argc, char **argv) {
         CHECK(!strcmp(got_room, t->room), "%s: the lobby code is '%s', wanted '%s'", t->name, got_room, t->room);
         int official = t->address && (!strcmp(t->address, NET_OFFICIAL_LOBBY) || !strcmp(t->address, NA_LOBBY) || !strcmp(t->address, "lobby.example:39421"));
         int relay = t->env && !strncmp(t->env, "SSBU_NET_ROOMS_RELAY=", 21) ? t->env[21] != '0' : !(t->relay_file && !strncmp(t->relay_file, "off", 3));   /* (no file: not asked yet) */
+        if (t->env && strstr(t->env, "SSBU_OFFICIAL_LOBBY=")) relay = 1;   /* (SmashMP: a lobby the launcher names relays every match) */
         int direct = official ? !relay : t->direct;
         CHECK(atoi(got_direct) == direct, "%s: direct paths %s, wanted %d", t->name, got_direct, direct);
         if (t->kept_after) {   /* (Auto's pick kept for the next start: its region; "": no file) */

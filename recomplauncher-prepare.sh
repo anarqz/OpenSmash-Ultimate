@@ -7,15 +7,18 @@
 # On SteamOS and the other image-based systems the build runs in OpenSmash's container (tools/linux/container.sh): it is
 # made without asking (--container), since the launcher has no terminal to ask in, and nothing is added to the system.
 #
-#   recomplauncher-prepare.sh -Game <folder> -ProdKeys <file or folder> [-TitleKeys <file>] [-DryRun]
+#   recomplauncher-prepare.sh -Game <folder> -ProdKeys <file or folder> [-TitleKeys <file>] [-Hdr] [-DryRun]
+#
+# -Hdr (SmashMP): after the build, HewDraw Remix for the game's Play mode setting (tools/hdr_setup.py); the setup
+# succeeds either way.
 #
 # Without a game folder (the launcher's rebuild after an update: recomplauncher.json "keeps_copy" leaves out the paths
 # and keeps the bare -Game, -ProdKeys and -TitleKeys) it builds from what dump/ already holds from the game files.
 root="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 cd "$root" || exit 1
 
-game="" prod="" title="" dry=()
-flag() { case "$1" in -Game|-ProdKeys|-TitleKeys|-DryRun|-AcceptLicense) return 0;; esac; return 1; }
+game="" prod="" title="" hdr="" dry=()
+flag() { case "$1" in -Game|-ProdKeys|-TitleKeys|-DryRun|-AcceptLicense|-Hdr) return 0;; esac; return 1; }
 while [ $# -gt 0 ]; do
     # (a flag's value, unless the launcher left it out: then the next is a flag, or there is none)
     if [ $# -ge 2 ] && ! flag "$2"; then value="$2" n=2; else value="" n=1; fi
@@ -24,6 +27,7 @@ while [ $# -gt 0 ]; do
         -ProdKeys) prod="$value"; shift $n;;
         -TitleKeys) title="$value"; shift $n;;
         -DryRun) dry=(--dry-run); shift;;
+        -Hdr) hdr=1; shift;;
         -AcceptLicense) shift;;   # (Windows' compiler download: nothing to accept here)
         *) echo "recomplauncher-prepare.sh: unknown argument $1" >&2; exit 2;;
     esac
@@ -108,6 +112,11 @@ if [ ${#dry[@]} -eq 0 ]; then
         exit 1
     fi
     mkdir -p "$root/build" && date -u +%Y-%m-%dT%H:%M:%SZ >"$ready"
+    if [ -n "$hdr" ]; then   # (the Python the game runs os_mods.py with: runtime/hle_mod_switch.c)
+        say 0.995 "Installing HewDraw Remix"
+        py="$root/deps/venv/bin/python3"; [ -x "$py" ] || py="$root/deps/python/bin/python3"; [ -x "$py" ] || py=python3
+        "$py" "$root/tools/hdr_setup.py" >&2 </dev/null || true
+    fi
 fi
 say 1 "$([ -n "$nothing" ] && echo "Already built" || echo "Done")"
 exit 0

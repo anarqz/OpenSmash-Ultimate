@@ -2183,6 +2183,7 @@
     "Use that folder": "Usar esa carpeta",
     "OpenSmash goes into {0}.": "OpenSmash irá en {0}.",
     "The online pass was refused: this PC's date and time are wrong. Set them, then retry.": "Se rechazó el pase en línea: la fecha y la hora de este PC no son correctas. Ajústalas y reintenta.",
-    "The online pass was refused. Check this PC's date and time, then retry; if it happens again, sign in again.": "Se rechazó el pase en línea. Comprueba la fecha y la hora de este PC y reintenta; si vuelve a pasar, inicia sesión de nuevo."
+    "The online pass was refused. Check this PC's date and time, then retry; if it happens again, sign in again.": "Se rechazó el pase en línea. Comprueba la fecha y la hora de este PC y reintenta; si vuelve a pasar, inicia sesión de nuevo.",
+    "Sign in to Infinity in Infinity Launcher to play online.": "Inicia sesión en Infinity desde Infinity Launcher para jugar en línea."
   }
 }

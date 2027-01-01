@@ -304,23 +304,16 @@ static void ticket_refresh(void) {
         memcpy(name, a + 1, (size_t)(b - a - 1));
     }
 }
-/* (#510) the official lobby and no ticket: net_status says so, and what to do. A launcher that signs in names itself
- * (OPENSMASH_LAUNCHER_VERSION, OpenSmash.Core.VersionInfo.EnvName) or the ticket's file; neither, on Windows, is an
- * OpenSmash.exe from before the account sign-in (v0.4.x: a copy that follows main keeps it without the .NET SDK) or
- * no launcher at all, and "sign in in the launcher" cannot be done there. */
+/* (#510) the lobby and no ticket: net_status says so, and what to do */
 static volatile LONG no_ticket;
+/* (SmashMP) Infinity Launcher starts the game on either network: Infinity's lobby, which it names (SSBU_OFFICIAL_LOBBY),
+ * or OpenSmash's official one, with its OpenSmash sign-in */
+static int on_infinity(void) { char named[256]; return net_region_override(named, sizeof named); }
+static const char *ticket_lobby(void) { return on_infinity() ? "Infinity" : "the official lobby"; }
 static const char *no_ticket_hint(void) {
-    const char *il = getenv("INFINITY_LAUNCHER");   /* (SmashMP: Infinity Launcher signs in, on Infinity or on OpenSmash) */
-    if (il && *il && strcmp(il, "0")) return "sign in in Infinity Launcher (the game's Online setting says where), then start the game again";
-    const char *lv = getenv("OPENSMASH_LAUNCHER_VERSION"), *f = getenv("SSBU_ONLINE_TICKET_FILE");
-    if ((lv && *lv) || (f && *f)) return "SIGN IN in the OpenSmash launcher, then join again";
-#ifdef _WIN32
-    return "this launcher is too old to sign in: get the new OpenSmash.exe (tools\\build_launcher.ps1 with the .NET 8 SDK, or an update), then SIGN IN";
-#else
-    return "start the game from the OpenSmash launcher and SIGN IN there";
-#endif
+    return on_infinity() ? "start the game from Infinity Launcher, signed in to your Infinity account"
+                         : "sign in to OpenSmash in Infinity Launcher (its Online network setting), then start the game again";
 }
-
 /* online_name.txt (one is picked and kept there when it is missing), where SSBU_NET_NAME does not say a name. */
 static void name_from_file(void) {
     char line[256];
@@ -360,6 +353,22 @@ static void configure_from_files(void) {
     /* (v0.5.0: online_direct.txt does not turn direct paths on with a lobby server: they show the player's
      * address, so they are off there unless SSBU_NET_DIRECT=1 asks for them with another lobby. It is read for private
      * rooms, where they are on by default: net_start's "a private room") */
+}
+
+/* (SmashMP) The official lobby named by the launcher (SSBU_NET_RELAY, as Infinity Launcher does with the lobby it signed
+ * the player in to) keeps the lobby code online_server.txt gives the official lobby: HDR's queue (tools/hdr_queue.py
+ * writes "<official lobby> hdrN") and a private code. A code for another server, the LAN or hosting is not taken. */
+static void official_code_from_file(void) {
+    char line[256], host[256] = "", code[NAME_LEN + 1] = "";
+    if (!settings_line_read(config_path(CONFIG_ONLINE_SERVER), line, sizeof line)) return;
+    if (sscanf(line, "%255s %32s", host, code) == 2 && means_public_lobby(host)) {
+        /* HDR's queue codes are OpenSmash's regions' (hdr1 NA, hdr2 EU, hdr3 SA); a lobby the launcher names is one for
+         * everyone, so every HDR player meets on one code there */
+        char named[256];
+        int hdr_queue = !_strnicmp(code, "hdr", 3) && code[3] >= '1' && code[3] <= '9' && !code[4];
+        snprintf(room, sizeof room, "%s", hdr_queue && net_region_override(named, sizeof named) ? "hdr" : code);
+        room_named = 1;
+    }
 }
 
 /* A friend's "Join" in Discord for another lobby (net_discord.c): config/discord_join.txt, one line "<r|a> <lobby>
@@ -478,7 +487,10 @@ static BOOL CALLBACK configure_once(PINIT_ONCE once, void *param, void **ctx) {
     else if (r && *r) {
         /* (the macOS and Linux launchers pass online_server.txt's first word as SSBU_NET_RELAY: "auto", "na" and "eu"
          * are the public lobby there too - issue #259, they were taken as host names and nothing was joined) */
-        if (means_public_lobby(r)) snprintf(relay_text, sizeof relay_text, "%s", PUBLIC_LOBBY);
+        if (means_public_lobby(r)) {
+            snprintf(relay_text, sizeof relay_text, "%s", PUBLIC_LOBBY);
+            if (!getenv("SSBU_NET_ROOM")) official_code_from_file();
+        }
         else if (_stricmp(r, "off")) snprintf(relay_text, sizeof relay_text, "%s", r);
     }
     else if (settings_online()) configure_from_files();
@@ -511,11 +523,14 @@ static BOOL CALLBACK configure_once(PINIT_ONCE once, void *param, void **ctx) {
         const char *e = getenv("SSBU_NET_ROOMS_RELAY");
         int relay = e && *e ? strcmp(e, "0") != 0
                             : !(settings_line_read(config_path(CONFIG_ONLINE_ROOMS_RELAY), v2, sizeof v2) && !_strnicmp(v2, "off", 3));
+        char named[256];   /* (SmashMP: a lobby the launcher names - Infinity's - relays every match: no player's address
+                            * reaches another, whatever "Always use the relay" was left at on OpenSmash's servers) */
+        if (net_region_override(named, sizeof named)) relay = 1;
         official = 1;
         direct_ok = !relay;
         ticket_refresh();
         InterlockedExchange(&no_ticket, !ticket[0]);
-        if (!ticket[0]) fprintf(stderr, "[net] no lobby ticket, the official lobby takes signed-in players only: %s\n", no_ticket_hint());
+        if (!ticket[0]) fprintf(stderr, "[net] no lobby ticket, %s takes signed-in players only: %s\n", ticket_lobby(), no_ticket_hint());
     }
     return TRUE;
 }
@@ -3345,7 +3360,7 @@ void net_status(char *out, size_t n) {
     start();
     if (net_backend) { net_backend->status(out,n); return; }
     if (!configured) { if (n) out[0] = 0; return; }
-    if (no_ticket && !joined) { snprintf(out, n, "Netplay: not signed in, the official lobby takes signed-in players only\n%s", no_ticket_hint()); return; }
+    if (no_ticket && !joined) { snprintf(out, n, "Netplay: not signed in, %s takes signed-in players only\n%s", ticket_lobby(), no_ticket_hint()); return; }
     if (!joined && no_port[0]) { snprintf(out, n, "Netplay: %s", no_port); return; }
     if (!joined && reject_words(out, n, "Netplay: ")) return;
     if (lan_mode && !joined && lan_state != NET_LAN_FOUND) { snprintf(out, n, "Netplay: looking for a room on this network..."); return; }

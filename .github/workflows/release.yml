@@ -83,7 +83,11 @@ jobs:
         run: |
           tag="${{ needs.check.outputs.tag }}"
           pre=(); [ "$channel" = testing ] && pre=(--prerelease)
+          # (infinity.json: how Infinity Launcher installs, sets up and starts this release - its settings included;
+          # after the manifest, which lists the game's own files only)
+          python3 -c "import json; json.load(open('infinity.json', encoding='utf-8'))"
+          cp infinity.json dist/
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft "${pre[@]}" --verify-tag \
             --title "OpenSmash ${{ needs.check.outputs.version }}" \
-            --notes "OpenSmash ${{ needs.check.outputs.version }} for Infinity: install and start it from Infinity Launcher, which signs you in with your Infinity account." \
+            --notes "OpenSmash ${{ needs.check.outputs.version }} for Infinity: install and start it from Infinity Launcher, which signs you in and plays online on Infinity or on OpenSmash's servers." \
             dist/*

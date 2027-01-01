@@ -14,6 +14,7 @@ It is the merge of [WindowSmash](https://github.com/OpenSmash-Ultimate/WindowSma
 This is InfinityMP's fork, **SmashMP**: it is installed, updated and started by [Infinity Launcher](https://infinitymp.dev), and plays online on the Infinity network through InfinityMP's own server ([OpenSmashMP](https://github.com/InfinityMP/OpenSmashMP)) or on OpenSmash's official servers. OpenSmash's own launchers are not in it: Infinity Launcher carries the game's settings.
 
 - **Online on Infinity or on OpenSmash.** The game's **Online** setting in Infinity Launcher says where: the Infinity lobby (InfinityMP's server, signed in with your Infinity account, every match relayed), or OpenSmash's official servers by region (EU, NA East and South America; **Auto** picks the one that answers soonest), signed in with an OpenSmash account. Quickplay always goes through the server, so no player's internet address reaches another player; on OpenSmash's servers rooms and arenas connect the players straight to each other unless you turn on **Always use the relay**.
+- **HewDraw Remix.** Tick **Install HewDraw Remix** in the setup's options, then choose it in the game's settings: **Game > Play mode**. Online, HDR players meet HDR players only.
 - **Rollback netplay** for fights, with no router setup.
 - **Points** for matches both players' games agree on, shown on Infinity.
 - Details and troubleshooting: [Multiplayer guide](docs/MULTIPLAYER.md) (written for OpenSmash; the Infinity parts are in OpenSmashMP's README).

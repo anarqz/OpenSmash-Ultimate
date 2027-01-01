@@ -143,8 +143,38 @@ static int run_python(const char *args, DWORD wait_ms) {
 #endif
 
 /* ---- the game's start ---- */
+/* (SmashMP) The Play mode Infinity Launcher's setting writes, config/play_mode.txt: "hdr" starts HewDraw Remix alone
+ * (os_mods.py hdr-only on: ARCropolis' HDR workspace, HDR's Quickplay code, netplay version 2), anything else the
+ * player's own mods (hdr-only off). No file: as the mods were left (the game's own menu, an older install). HDR is
+ * installed by the setup's "Install HewDraw Remix" (tools/recomplauncher_prepare.ps1 -Hdr). */
+static void play_mode_at_start(void) {
+    char path[1200], word[16] = "";
+    snprintf(path, sizeof path, "%s/config/play_mode.txt", root);
+    char *mode = read_all(path, 4096);
+    if (!mode) return;
+    sscanf(mode, "%15s", word);
+    free(mode);
+    snprintf(path, sizeof path, "%s/mods/mods.json", root);
+    char *mods = read_all(path, 8 << 20);
+    int hdr_now = mods && strstr(mods, "\"hdr_only\"");
+    free(mods);
+    int hdr_wanted = !_stricmp(word, "hdr");
+    if (hdr_wanted == hdr_now) return;
+    snprintf(path, sizeof path, "%s/dump/hdr/installed.json", root);   /* (tools/hdr.py installed()) */
+    if (hdr_wanted && !exists(path)) {
+        fprintf(stderr, "[mods] Play mode hdr, but HewDraw Remix is not installed: the player's own mods. Set up again in "
+                        "Infinity Launcher with Install HewDraw Remix ticked\n");
+        return;
+    }
+    fprintf(stderr, "[mods] Play mode %s: %s\n", word, hdr_wanted ? "HewDraw Remix alone" : "the player's own mods");
+    int code = run_python(hdr_wanted ? "hdr-only on" : "hdr-only off", 15 * 60 * 1000);
+    if (code) fprintf(stderr, "[mods] the Play mode did not change (os_mods.py hdr-only, code %d): %s\n", code,
+                      hdr_wanted ? "is HDR installed? Set up again in Infinity Launcher with Install HewDraw Remix" : "see the log");
+}
+
 void mods_start(const char *data_dir) {
     root_from(data_dir);
+    play_mode_at_start();
     char path[1200];
     snprintf(path, sizeof path, "%s/dump/mods/apply_pending", root);
     if (exists(path)) {   /* (the settings menu turned a mod on or off: applied before the game reads them) */

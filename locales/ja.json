@@ -2182,6 +2182,7 @@
     "Use that folder": "そのフォルダーを使う",
     "OpenSmash goes into {0}.": "OpenSmash は {0} に入ります。",
     "The online pass was refused: this PC's date and time are wrong. Set them, then retry.": "オンラインパスが拒否されました。この PC の日付と時刻が正しくありません。直してから再試行してください。",
-    "The online pass was refused. Check this PC's date and time, then retry; if it happens again, sign in again.": "オンラインパスが拒否されました。この PC の日付と時刻を確認してから再試行してください。再び起きる場合は、サインインし直してください。"
+    "The online pass was refused. Check this PC's date and time, then retry; if it happens again, sign in again.": "オンラインパスが拒否されました。この PC の日付と時刻を確認してから再試行してください。再び起きる場合は、サインインし直してください。",
+    "Sign in to Infinity in Infinity Launcher to play online.": "オンラインでプレイするには、Infinity LauncherでInfinityにログインしてください。"
   }
 }
