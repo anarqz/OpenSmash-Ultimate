@@ -174,6 +174,13 @@ class PlayerServices(unittest.TestCase):
         self.native.sha256.side_effect = lambda data: hashlib.sha256(data).digest()
         self.native.file_sha256.side_effect = lambda path: hashlib.sha256(Path(path).read_bytes()).digest()
         self.native.online_mods.return_value = True
+        # launch_io reads through the console's module when it is first imported here, not before.
+        self.native.size.side_effect = os.path.getsize
+        def read(path, offset, size):
+            with open(path, "rb") as stream:
+                stream.seek(offset)
+                return stream.read(size)
+        self.native.read.side_effect = read
         self.enterContext(patch.object(mods, "_net_selection", None))
         self.enterContext(patch.dict(sys.modules, {
             "_opensmash_io": self.native,
