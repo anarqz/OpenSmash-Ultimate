@@ -37,8 +37,29 @@ class InfinityManifest(unittest.TestCase):
 
     def test_the_launcher_it_needs_has_the_network_choice(self):
         # (Infinity Launcher 0.4.12: the Online network setting, other_servers' OpenSmash sign-in, the setup's optional switches)
+        # (0.4.14: the mods block's json list, hidden, refused_files and changed_file; an older launcher writes it as ini)
         version = tuple(int(n) for n in MANIFEST['min_launcher'].split('.'))
-        self.assertGreaterEqual(version, (0, 4, 12))
+        self.assertGreaterEqual(version, (0, 4, 14))
+
+    def test_mods_are_where_the_game_reads_them(self):
+        mods = MANIFEST['mods']
+        self.assertEqual((mods['dir'], mods['list']['file'], mods['list']['style']), ('{install}/mods', '{mods}/mods.json', 'json'))
+        self.assertIn('*.nro', mods['refused_files'])
+
+    def test_host_and_join_set_the_private_play_the_game_reads(self):
+        # (launchers before 0.4.15 leave connect out; runtime/net_relay.c private_target: "host", or the host's code)
+        connect = MANIFEST['connect']
+        self.assertEqual(connect['host']['env'], {'SSBU_PRIVATE_PLAY': 'host'})
+        self.assertEqual(connect['join']['env'], {'SSBU_PRIVATE_PLAY': '{address}'})
+        self.assertIn('getenv("SSBU_PRIVATE_PLAY")', read('runtime/net_relay.c'))
+
+    def test_import_miis_runs_the_miis_tool(self):
+        task = next(t for t in MANIFEST['tasks'] if t['id'] == 'miis')
+        self.assertEqual(task['args'][-2:], ['{install}/tools/miis.py', 'import'])
+        self.assertTrue((ROOT / 'tools/miis.py').is_file())
+        self.assertFalse([p for p in task['program'] if p.endswith(('.bat', '.cmd'))])   # (the launcher refuses them)
+        self.assertEqual(task['program'][-1], 'import-miis.sh')
+        self.assertTrue(read('import-miis.sh').startswith('#!/bin/sh\n'))
 
     def test_every_setting_writes_a_known_file(self):
         known = configs()

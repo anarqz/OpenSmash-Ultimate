@@ -2,7 +2,7 @@
   "format": 1,
   "stage": "beta",
   "channel": "official",
-  "min_launcher": "0.4.12",
+  "min_launcher": "0.4.14",
   "name": "Super Smash Bros. Ultimate",
   "short_name": "Smash Ultimate",
   "about": "Everyone is here, now natively on your PC. OpenSmash rebuilds Super Smash Bros. Ultimate into a program made for your computer, with no emulator.",
@@ -73,6 +73,126 @@
       }
     ]
   },
+  "mods": {
+    "dir": "{install}/mods",
+    "gamebanana": 6498,
+    "markers": [
+      "fighter",
+      "ui",
+      "sound",
+      "stream;",
+      "prebuilt;",
+      "effect",
+      "stage",
+      "camera",
+      "item",
+      "param",
+      "assist",
+      "boss",
+      "enemy",
+      "finding",
+      "pokemon",
+      "spirits",
+      "standard",
+      "common",
+      "menu",
+      "render",
+      "shader",
+      "snapshot",
+      "fighter_pass",
+      "miihat",
+      "replay",
+      "sp_enemy",
+      "flags"
+    ],
+    "hidden": [
+      "hdr",
+      "hdr-assets",
+      "hdr-stages",
+      "hdr-motion",
+      "*.hdr-old"
+    ],
+    "refused_files": [
+      "*.nro",
+      "system_data.bin"
+    ],
+    "changed_file": "{install}/dump/mods/apply_pending",
+    "list": {
+      "file": "{mods}/mods.json",
+      "style": "json",
+      "key": "mods",
+      "enabled": "enabled",
+      "order": "order",
+      "copy": "{mods}/mods.json.bak",
+      "origin": {
+        "id": "gamebanana",
+        "file_id": "file_id",
+        "name": "title",
+        "author": "author",
+        "category": "category",
+        "file_name": "file",
+        "thumb_url": "image"
+      }
+    }
+  },
+  "connect": {
+    "host": {
+      "env": {
+        "SSBU_PRIVATE_PLAY": "host"
+      },
+      "help": "The game copies your room code: give it to your friends. Then choose Local Wireless > Create a Room. If nobody can join, open UDP port 39420 on your router."
+    },
+    "join": {
+      "env": {
+        "SSBU_PRIVATE_PLAY": "{address}"
+      },
+      "help": "Ask the host for their room code or address. Then choose Local Wireless > Rooms List. You both need the same mods and version."
+    }
+  },
+  "tasks": [
+    {
+      "id": "miis",
+      "label": "Import Miis",
+      "help": "Your own Miis, in the game from its next start",
+      "program": [
+        "deps/venv/Scripts/python.exe",
+        "deps/python/python.exe",
+        "deps/venv/bin/python3",
+        "deps/python/bin/python3",
+        "import-miis.sh"
+      ],
+      "args": [
+        "-X",
+        "utf8",
+        "{install}/tools/miis.py",
+        "import"
+      ],
+      "choices": [
+        {
+          "id": "pc",
+          "label": "Find them in the emulators on this PC"
+        },
+        {
+          "id": "file",
+          "label": "From a Mii file",
+          "args": [
+            "{file}"
+          ],
+          "file": {
+            "extensions": [
+              "dat",
+              "charinfo",
+              "nfsd",
+              "nfcd",
+              "ffsd",
+              "cfsd",
+              "bin"
+            ]
+          }
+        }
+      ]
+    }
+  ],
   "options": {
     "config": [
       {
