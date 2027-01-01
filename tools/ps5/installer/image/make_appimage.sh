@@ -17,7 +17,8 @@ BOX=$(command -v podman || command -v docker) || { echo "podman or docker is nee
 S=$OUT/appimage         # what the container gets; gone at the end
 rm -rf "$S"; trap 'rm -rf "$S"' EXIT
 mkdir -p "$S/art" "$S/data" "$OUT/dist"
-cp "$HERE"/{app,console,desktop,gamefiles,playerzip,release}.py "$S/"
+cp "$HERE"/{app,console,desktop,gamefiles,playerzip,release,unpack}.py "$S/"
+cp "$ROOT"/tools/{nsz,aes_ctr,objcache,patient}.py "$S/"    # unpack.py's: a compressed package made plain (make.py TOOLS)
 cp "$ROOT/LICENSE" "$S/data/"
 if [[ -f $OUT/work/release.txt ]]; then cp "$OUT/work/release.txt" "$S/data/"; fi
 cp "$ROOT/tools/ps5/launcher/branding/icon0.png" "$S/art/"
@@ -33,7 +34,7 @@ cat > "$S/Containerfile" <<'EOF'
 FROM docker.io/library/ubuntu:22.04
 RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
         python3 libpython3.10 python3-tk python3-pip binutils fonts-noto-core ca-certificates curl squashfs-tools \
-    && pip install -q pyinstaller==6.22.3
+    && pip install -q pyinstaller==6.22.3 pycryptodomex==3.24.2 zstandard==0.26.0
 ARG NAME RUNTIME RUNTIME_SHA
 COPY . /src/
 RUN cd /src && python3 -m PyInstaller --noconfirm --log-level WARN --onedir --name SmashMP-PS5 \

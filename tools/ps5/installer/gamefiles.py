@@ -1,10 +1,10 @@
 """The player's own game files, checked on this PC as far as that is cheap, before they go to the PS5.
 
 What the launcher reads from the app folder (tools/ps5/launcher/launch_setup.py, game_card.py, archive_program.py,
-addons.py): the base game as a game card image (.xci, "HEAD" at 0x100), the 13.0.5 update as an .nsp (an .nsz only when
-its program is not compressed), prod.keys, and DLC in dlc/ (.nsp, .nsz, .zip or .7z). The console checks each of them
-again, with the keys; this only catches the common mistakes early. prod.keys is read to count its keys: its values are
-never shown, logged or kept.
+addons.py): the base game as a game card image (.xci, "HEAD" at 0x100) or a package (.nsp), the 13.0.5 update as an
+.nsp, prod.keys, and DLC in dlc/ (.nsp, .nsz, .zip or .7z). A compressed base game or update (.nsz) is fine here: it is
+unpacked on this PC before it is sent (unpack.py). The console checks each of them again, with the keys; this only
+catches the common mistakes early. prod.keys is read to count its keys: its values are never shown, logged or kept.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import os
 import struct
 import xml.etree.ElementTree as ET
 
+import unpack
 from console import ADDON, BASE, KEYS, UPDATE, Problem, size_text
 
 TITLE = 0x01006A800016E000          # Super Smash Bros. Ultimate (tools/ps5/patch_metadata.py)
@@ -29,17 +30,25 @@ def check(kind: str, path: str) -> str:
 
 
 def check_base(path: str, size: int) -> str:
-    low = path.lower()
-    if low.endswith(".xcz"):
-        raise Problem("This game card image is compressed (.xcz). SSU reads an .xci only: decompress it, then choose the .xci.")
-    if low.endswith((".nsp", ".nsz")):
-        raise Problem("SSU reads the base game from a game card image (.xci) only. Choose your .xci here. The update goes "
-                      "in the next row.")
+    if path.lower().endswith(".xcz"):
+        raise Problem("This game card image is compressed (.xcz). Decompress it, then choose the .xci. A compressed "
+                      "package (.nsz) is fine as it is.")
     with open(path, "rb") as f:
-        f.seek(0x100)
-        if f.read(4) != b"HEAD":
-            raise Problem("This is not a game card image (.xci), or it was not copied whole.")
-    return f"Game card image  ·  {size_text(size)}"
+        head = f.read(0x104)
+        if head[:4] != b"PFS0":
+            if head[0x100:] != b"HEAD":
+                raise Problem("This is not a game card image (.xci) or a game package (.nsp, .nsz), or it was not copied whole.")
+            return f"Game card image  ·  {size_text(size)}"
+        f.seek(0)
+        for root in records(f, package(f, size)):
+            kind = root.findtext("Type")
+            if kind == "Patch":
+                raise Problem("This is an update, not the game itself. Choose it in the next row.")
+            if kind == "AddOnContent":
+                raise Problem("This is DLC, not the game itself. Add it under DLC.")
+            if kind == "Application" and int(root.findtext("Id") or "0", 16) != TITLE:
+                raise Problem("This is another game. Choose your Super Smash Bros. Ultimate.")
+    return f"Game package  ·  {size_text(size)}{unpack.note(path)}"
 
 
 def package(f, size: int) -> list[tuple[str, int, int]]:
@@ -64,25 +73,25 @@ def package(f, size: int) -> list[tuple[str, int, int]]:
     return out
 
 
-def check_update(path: str, size: int) -> str:
-    with open(path, "rb") as f:
-        files = package(f, size)
-        names = [n.lower() for n, _, _ in files]
-        if any(n.endswith(".ncz") for n in names):
-            raise Problem("This update is compressed inside. Turn it back into a plain .nsp (for example with nsz -D) and "
-                          "choose that.")
-        records = [(o, n) for name, o, n in files if name.lower().endswith(".cnmt.xml") and n <= 1 << 20]
-        for at, length in records:
+def records(f, files: list[tuple[str, int, int]]):
+    """A package's public content records (its .cnmt.xml files), parsed: what it is, of which title and version."""
+    for name, at, length in files:
+        if name.lower().endswith(".cnmt.xml") and length <= 1 << 20:
             f.seek(at)
             try:
-                root = ET.fromstring(f.read(length))
+                yield ET.fromstring(f.read(length))
             except ET.ParseError:
                 continue
+
+
+def check_update(path: str, size: int) -> str:
+    with open(path, "rb") as f:
+        for root in records(f, package(f, size)):
             kind = root.findtext("Type")
             if kind == "AddOnContent":
                 raise Problem("This is DLC, not the update. Add it under DLC.")
             if kind == "Application":
-                raise Problem("This is the base game, not the update. SSU reads the base game from an .xci only.")
+                raise Problem("This is the base game, not the update. Choose it in the row above.")
             if kind != "Patch":
                 continue
             if int(root.findtext("OriginalId") or "0", 16) != TITLE or int(root.findtext("Id") or "0", 16) != PATCH:
@@ -91,8 +100,8 @@ def check_update(path: str, size: int) -> str:
             if version != UPDATE_VERSION:
                 name = VERSIONS.get(version, f"v{version >> 16}")
                 raise Problem(f"This is the {name} update. SSU needs 13.0.5 (v31).")
-            return f"Update 13.0.5  ·  {size_text(size)}"
-    return f"Update  ·  {size_text(size)}  ·  the PS5 checks its version when SSU starts"
+            return f"Update 13.0.5  ·  {size_text(size)}{unpack.note(path)}"
+    return f"Update  ·  {size_text(size)}{unpack.note(path)}  ·  the PS5 checks its version when SSU starts"
 
 
 def read_keys(path: str, size: int) -> dict[str, int]:

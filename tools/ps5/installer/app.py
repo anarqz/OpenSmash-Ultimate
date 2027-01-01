@@ -1,7 +1,7 @@
 """SmashMP for PS5: one window that takes a player from their own copy of the game to SmashMP on their PS5.
 
     1. Your PS5       its address; what is on it now
-    2. Your game      the player's game card image, 13.0.5 update, prod.keys and DLC; what is on the PS5 already needs nothing
+    2. Your game      the player's base game, 13.0.5 update, prod.keys and DLC; what is on the PS5 already needs nothing
     3. Install        downloads SmashMP's PS5 app, sends it and the game files, has ShadowMountPlus add it
     4. Ready to play
 
@@ -33,6 +33,7 @@ import console
 import desktop
 import gamefiles
 import release
+import unpack
 from console import ADDON, BASE, KEYS, UPDATE, Cancelled, Console, Problem, Send, Status, size_text
 from playerzip import PlayerZip
 
@@ -44,8 +45,8 @@ FONT = "Segoe UI" if desktop.WINDOWS else "Noto Sans"      # the AppImage brings
 SETTINGS = desktop.HOME / "settings.json"
 LOG = desktop.HOME / "log.txt"
 # The rows of page 2: what, in a few words, and the file dialog's filter
-GAME_ROWS = ((BASE, "Game card image", "Your Super Smash Bros. Ultimate, as an .xci", ("*.xci",)),
-             (UPDATE, "Update 13.0.5", "The 13.0.5 update, as an .nsp", ("*.nsp", "*.nsz")),
+GAME_ROWS = ((BASE, "Base game", "Your Super Smash Bros. Ultimate, as an .xci, .nsp or .nsz", ("*.xci", "*.nsp", "*.nsz")),
+             (UPDATE, "Update 13.0.5", "The 13.0.5 update, as an .nsp or .nsz", ("*.nsp", "*.nsz")),
              (KEYS, "prod.keys", "The keys of your own Switch", ("*.keys", "*.txt")),
              (ADDON, "DLC (optional)", "As .nsp, .nsz, .zip or .7z", ("*.nsp", "*.nsz", "*.zip", "*.7z")))
 NEEDED = (BASE, UPDATE, KEYS)
@@ -418,7 +419,7 @@ class App:
         else:
             yield (True if s.record else None), "SmashMP", s.installed_text()
         g = s.game
-        there = [n for n, ok in (("game card image", g.base), ("update", g.update), ("prod.keys", g.keys)) if ok]
+        there = [n for n, ok in (("base game", g.base), ("update", g.update), ("prod.keys", g.keys)) if ok]
         text = ("On the PS5: " + ", ".join(there) if there else "Not on the PS5 yet") + (f", DLC ({len(g.dlc)})" if g.dlc else "")
         yield (True if len(there) == 3 else None), "Your game files", text
         if s.free is not None:
@@ -523,7 +524,7 @@ class App:
             return dict((k, w) for k, _, w, _ in GAME_ROWS)[kind], MUTED, False
         fine, what = self.checked.get(path, (False, "Reading it..."))
         text = f"{os.path.basename(path)}\n{what}"
-        if fine and any(r.size == os.path.getsize(path) for r in there):
+        if fine and any(r.size == unpack.sent_size(path) for r in there):
             text += "  ·  on your PS5 already"
         return text, GOOD if fine else MUTED if what == "Reading it..." else BAD, fine
 
@@ -537,12 +538,16 @@ class App:
             ready = ready and fine
         self.b_next.enable(ready)
 
-    def sends(self) -> list[Send]:
-        """The chosen files, opened, for Console.send_game_files."""
+    def sends(self, say=lambda text: None) -> list[Send]:
+        """The chosen files, opened, for Console.send_game_files. A compressed base game or update goes as the plain
+        package it is unpacked to, once the PS5 turns out not to have it; say tells how far that is."""
         out = []
         for kind in (KEYS, UPDATE, BASE, ADDON):        # the small ones first
             for path in ([self.picks[kind]] if kind != ADDON else self.picks[ADDON]):
-                if path:
+                if path and kind in (BASE, UPDATE) and unpack.plain_size(path):
+                    plain = unpack.Plain(path, say, self.cancel)
+                    out.append(Send(kind, plain, plain.name, plain.size))
+                elif path:
                     name = "prod.keys" if kind == KEYS else os.path.basename(path)
                     out.append(Send(kind, open(path, "rb"), name, os.path.getsize(path)))   # noqa: SIM115  (closed by install_all)
         return out
@@ -653,9 +658,10 @@ class App:
             self.log(f"{len(got['ready'])} of SmashMP's files sent")
 
         def send_game():
-            items = self.sends()
+            progress, say = self.report("game", True)
+            items = self.sends(say)
             try:
-                return self.console.send_game_files(items, self.report("game", True)[0], self.cancel, self.notes.append)
+                return self.console.send_game_files(items, progress, self.cancel, self.notes.append)
             finally:
                 for i in items:
                     i.src.close()
@@ -699,6 +705,7 @@ class App:
 
     def installed(self, added):
         self.finish()
+        unpack.clear()
         self.log("installed" if added else "sent; ShadowMountPlus does not run")
         self.page_done(added)
 
@@ -789,8 +796,10 @@ def main() -> None:
         root.withdraw()
         messagebox.showinfo(NAME, "This is open already, in another window.")
         return
+    unpack.clear()          # what an earlier run that was closed or cut short left
     app = App(root, os.path.abspath(sys.argv[sys.argv.index("--zip") + 1]) if "--zip" in sys.argv else "")
     root.mainloop()
+    unpack.clear()
     app.log("ended")
 
 

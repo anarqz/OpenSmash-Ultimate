@@ -23,6 +23,7 @@ import console  # noqa: E402
 import gamefiles  # noqa: E402
 import playerzip  # noqa: E402
 import release  # noqa: E402
+import unpack  # noqa: E402
 from console import ADDON, BASE, KEYS, UPDATE, Cancelled, Console, Problem, Send, ShadowMount  # noqa: E402
 from fake_ps5 import FakePs5  # noqa: E402
 from playerzip import PlayerZip  # noqa: E402
@@ -74,6 +75,39 @@ def cnmt(kind="Patch", version=0x1F0000, title="0x01006a800016e800", original="0
 
 def xci(size=0x4000) -> bytes:
     return (bytes(0x100) + b"HEAD").ljust(size, b"\x11")
+
+
+NCA = b"NCA3" + bytes(0x3FFC) + bytes((i * 7 + (i >> 9)) & 0xFF for i in range(0x20000))      # a made-up header, then a plain body
+BASE_XML = cnmt("Application", 0, "0x01006a800016e000")
+
+
+def ncz(nca: bytes = NCA) -> bytes:
+    """An NCA as an .ncz, in the form players' files have: its header, its one section, its body as one zstd stream."""
+    try:
+        from compression.zstd import compress
+    except ImportError:
+        import zstandard
+        compress = zstandard.ZstdCompressor().compress
+    section = struct.pack("<QQQQ", 0x4000, len(nca) - 0x4000, 1, 0) + bytes(32)
+    return nca[:0x4000] + struct.pack("<8sQ", b"NCZSECTN", 1) + section + compress(nca[0x4000:])
+
+
+def nsz(xml: bytes = BASE_XML) -> bytes:
+    return nsp({"t.tik": b"T" * 704, "program.ncz": ncz(), "meta.cnmt.nca": b"M" * 3584, "meta.cnmt.xml": xml})
+
+
+def files_of(package: bytes) -> dict:
+    """{name: contents} of an .nsp."""
+    count, strings = struct.unpack_from("<II", package, 4)
+    data, out = 16 + 24 * count + strings, {}
+    for i in range(count):
+        off, size, at = struct.unpack_from("<QQI", package, 16 + 24 * i)
+        name = package[16 + 24 * count + at:package.index(b"\0", 16 + 24 * count + at)].decode()
+        out[name] = package[data + off:data + off + size]
+    return out
+
+
+PLAIN = {"t.tik": b"T" * 704, "program.nca": NCA, "meta.cnmt.nca": b"M" * 3584, "meta.cnmt.xml": BASE_XML}
 
 
 KEYS_TEXT = f"header_key = {KEY}\nkey_area_key_application_00 = {'01' * 16}\ntitlekek_00 = {'02' * 16}\n".encode()
@@ -259,6 +293,85 @@ class WithPs5(unittest.TestCase):
             self.console.send_game_files(self.game(base=BIG), quiet, self.cancel)
         self.assertFalse((self.app / "Smash.xci").exists())
 
+    def unpacked(self) -> Path:
+        """unpack.py's folder for this test, in place of the setup's own."""
+        folder = self.root / "unpacked"
+        patcher = mock.patch.object(unpack, "FOLDER", folder)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return folder
+
+    def test_a_package_as_the_base_game(self):
+        """An .nsp is sent as it is, and on the PS5 it is the base game by its size: the update is a package too."""
+        base = nsp({"program.nca": NCA, "meta.cnmt.xml": BASE_XML})
+        with mock.patch.object(console, "BASE_FLOOR", 0x8000):
+            self.app.mkdir(parents=True)
+            (self.app / "their.xci").write_bytes(xci(0x9000))
+            notes = []
+            sent = self.console.send_game_files([Send(UPDATE, io.BytesIO(b"U" * 3000), "Smash 13.0.5.nsp", 3000),
+                                                 Send(BASE, io.BytesIO(base), "Smash.nsp", len(base))], quiet, self.cancel, notes.append)
+            self.assertEqual(sent, ["Smash 13.0.5.nsp", "Smash.nsp"])
+            self.assertEqual((self.app / "Smash.nsp").read_bytes(), base)
+            self.assertTrue(any("their.xci.old" in n for n in notes))       # one base game for the launcher to find
+            g = self.console.status().game
+            self.assertEqual(([r.name for r in g.base], [r.name for r in g.update]), (["Smash.nsp"], ["Smash 13.0.5.nsp"]))
+            again = [Send(UPDATE, io.BytesIO(b"U" * 3000), "Smash 13.0.5.nsp", 3000), Send(BASE, io.BytesIO(base), "Smash.nsp", len(base))]
+            self.assertEqual(self.console.send_game_files(again, quiet, self.cancel), [])
+
+    def test_a_compressed_package_is_unpacked_here_and_sent_plain(self):
+        folder = self.unpacked()
+        src = self.root / "Smash [v0].nsz"
+        src.write_bytes(nsz())
+        said = []
+        plain = unpack.Plain(str(src), said.append, self.cancel)
+        self.assertEqual((plain.name, plain.size), ("Smash [v0].nsp", unpack.sent_size(str(src))))
+        self.assertFalse(folder.exists())                                   # nothing is made before it is read
+        with mock.patch.object(console, "BASE_FLOOR", 0x8000):
+            self.assertEqual(self.console.send_game_files([Send(BASE, plain, plain.name, plain.size)], quiet, self.cancel), ["Smash [v0].nsp"])
+            plain.close()
+            sent = (self.app / "Smash [v0].nsp").read_bytes()
+            self.assertEqual((len(sent), files_of(sent)), (plain.size, PLAIN))
+            self.assertEqual(said[-1], "")
+            self.assertEqual([r.name for r in self.console.status().game.base], ["Smash [v0].nsp"])
+            unpack.clear()
+            self.assertFalse(folder.exists())
+            again = unpack.Plain(str(src), said.append, self.cancel)        # on the PS5 already: not unpacked again
+            self.assertEqual(self.console.send_game_files([Send(BASE, again, again.name, again.size)], quiet, self.cancel), [])
+            self.assertFalse(folder.exists())
+
+    def test_unpacking_stops_and_fails_without_leftovers(self):
+        folder = self.unpacked()
+        src = self.root / "Smash.nsz"
+        src.write_bytes(nsz())
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(Cancelled):
+            unpack.Plain(str(src), quiet, stop).read(1)
+        self.assertEqual(list(folder.iterdir()), [])
+        with mock.patch.object(unpack.shutil, "disk_usage", return_value=mock.Mock(free=1 << 20)), self.assertRaises(Problem) as e:
+            unpack.Plain(str(src)).read(1)
+        self.assertIn("free on this PC", str(e.exception))
+        for cut in (nsz()[:-0x400], nsz().replace(ncz()[0x4050:], bytes(len(ncz()) - 0x4050))):    # cut short; not a zstd stream
+            src.write_bytes(cut)
+            with self.assertRaises(Problem) as e:
+                unpack.Plain(str(src)).read()
+            self.assertIn("damaged", str(e.exception))
+            self.assertEqual(list(folder.iterdir()), [])
+
+    def test_a_stopped_transfer_goes_on_with_the_same_copy(self):
+        folder = self.unpacked()
+        src = self.root / "Smash.nsz"
+        src.write_bytes(nsz())
+        first = unpack.Plain(str(src))
+        first.read(16)
+        first.close()
+        made = (folder / "Smash.nsp").stat().st_mtime_ns
+        with mock.patch.object(unpack.nsz, "convert", side_effect=AssertionError("made again")):
+            second = unpack.Plain(str(src))
+            self.assertEqual(files_of(second.read()), PLAIN)
+            second.close()
+        self.assertEqual((folder / "Smash.nsp").stat().st_mtime_ns, made)
+
     def test_without_shadowmount(self):
         self.ps5.api_on = False
         s = self.console.status()
@@ -268,11 +381,36 @@ class WithPs5(unittest.TestCase):
 
     def test_the_whole_window(self):
         """Page 3's Install, as the window runs it: with a local zip, and nothing in the log of the keys."""
+        a, files, log = self.window("Smash.xci", xci(), "Smash [13.0.5].nsp", nsp({"a.cnmt.xml": cnmt(), "b.nca": b"x"}))
+        self.assertEqual(a.home_name, "SmashStation Ultimate")
+        self.assertEqual((self.app / "Smash.xci").read_bytes(), files[BASE].read_bytes())
+        self.assertEqual((self.app / "Smash [13.0.5].nsp").read_bytes(), files[UPDATE].read_bytes())
+        self.assertIn("SmashMP local", log.read_text())
+        self.assertNotIn(KEY, log.read_text())
+        self.assertEqual(self.console.status().installed_text(), "SmashMP local")
+
+    def test_the_whole_window_with_compressed_packages(self):
+        """A compressed base game and update: both on the PS5 as plain packages, under .nsp names."""
+        folder = self.unpacked()
+        with mock.patch.object(console, "BASE_FLOOR", 0x20000):
+            a, _files, log = self.window("Smash.nsz", nsz(), "Smash [13.0.5].nsz", nsp({"a.cnmt.xml": cnmt(), "b.ncz": ncz(NCA[:0x10000])}))
+            self.assertEqual(files_of((self.app / "Smash.nsp").read_bytes()), PLAIN)
+            self.assertEqual(files_of((self.app / "Smash [13.0.5].nsp").read_bytes()), {"a.cnmt.xml": cnmt(), "b.nca": NCA[:0x10000]})
+            g = self.console.status().game
+            self.assertEqual(([r.name for r in g.base], [r.name for r in g.update]), (["Smash.nsp"], ["Smash [13.0.5].nsp"]))
+            self.assertIn("on your PS5 already", a.game_text(BASE)[0])
+        self.assertIn("game files sent: prod.keys, Smash [13.0.5].nsp, Smash.nsp", log.read_text())
+        a.finish = a.page_done = a.log = quiet
+        a.installed(True)
+        self.assertFalse(folder.exists())                                   # the copies go once all is on the PS5
+
+    def window(self, base_name, base, update_name, update):
+        """(the window after its Install ran, the chosen files, the log)"""
         pc = self.root / "pc"
         pc.mkdir()
-        files = {BASE: pc / "Smash.xci", UPDATE: pc / "Smash [13.0.5].nsp", KEYS: pc / "prod.keys"}
-        files[BASE].write_bytes(xci())
-        files[UPDATE].write_bytes(nsp({"a.cnmt.xml": cnmt(), "b.nca": b"x"}))
+        files = {BASE: pc / base_name, UPDATE: pc / update_name, KEYS: pc / "prod.keys"}
+        files[BASE].write_bytes(base)
+        files[UPDATE].write_bytes(update)
         files[KEYS].write_bytes(KEYS_TEXT)
         a = app.App.__new__(app.App)
         a.console, a.status, a.cancel, a.notes, a.home_name = self.console, self.console.status(), threading.Event(), [], ""
@@ -280,15 +418,13 @@ class WithPs5(unittest.TestCase):
         a.local_zip = str(make_zip(self.root / "app.zip", app_files()))
         a.rows = mock.MagicMock()
         a.ui = lambda fn, *args: fn(*args)
+        a.checked = {str(p): (True, "") for p in files.values()}
         log = self.root / "log.txt"
         with mock.patch.object(app, "LOG", log):
             a.log("start")
             self.assertTrue(a.install_all())
-        self.assertEqual(a.home_name, "SmashStation Ultimate")
-        self.assertEqual((self.app / "Smash [13.0.5].nsp").read_bytes(), files[UPDATE].read_bytes())
-        self.assertIn("SmashMP local", log.read_text())
-        self.assertNotIn(KEY, log.read_text())
-        self.assertEqual(self.console.status().installed_text(), "SmashMP local")
+        a.status = self.console.status()
+        return a, files, log
 
 
 class Addresses(unittest.TestCase):
@@ -371,8 +507,16 @@ class GameFiles(unittest.TestCase):
     def test_base(self):
         self.assertIn("Game card image", gamefiles.check(BASE, self.file("Smash.xci", xci())))
         self.refused(BASE, "Smash.xci", bytes(0x200), "not a game card image")
-        self.refused(BASE, "Smash.nsp", nsp({}), "game card image (.xci) only")
+        self.refused(BASE, "Smash.bin", b"PK\3\4", "not a game card image (.xci) or a game package")
         self.refused(BASE, "Smash.xcz", xci(), "compressed")
+        for name, data in (("Smash.nsp", nsp({"p.nca": b"x", "m.cnmt.xml": BASE_XML})), ("Smash.nsp", nsp({"p.nca": b"x"}))):
+            self.assertRegex(gamefiles.check(BASE, self.file(name, data)), r"^Game package  ·  \d+ bytes$")
+        self.assertIn("compressed: unpacked on this PC first, to ", gamefiles.check(BASE, self.file("Smash.nsz", nsz())))
+        self.refused(BASE, "Smash.nsp", nsp({"m.cnmt.xml": cnmt()}), "an update, not the game")
+        self.refused(BASE, "Smash.nsp", nsp({"m.cnmt.xml": cnmt("AddOnContent")}), "This is DLC")
+        self.refused(BASE, "Smash.nsp", nsp({"m.cnmt.xml": cnmt("Application", 0, "0x0100000000010000")}), "another game")
+        self.refused(BASE, "Smash.nsz", nsp({"p.ncz": b"x"}), "damaged")
+        self.refused(BASE, "Smash.nsp", nsp({"p.nca": b"x" * 100})[:-50], "not whole")
 
     def test_update(self):
         self.assertIn("13.0.5", gamefiles.check(UPDATE, self.file("u.nsp", nsp({"a.cnmt.xml": cnmt(), "p.nca": b"x"}))))
@@ -382,7 +526,9 @@ class GameFiles(unittest.TestCase):
         self.refused(UPDATE, "u.nsp", nsp({"a.cnmt.xml": cnmt("AddOnContent")}), "This is DLC")
         self.refused(UPDATE, "u.nsp", nsp({"a.cnmt.xml": cnmt("Application")}), "base game")
         self.refused(UPDATE, "u.nsp", nsp({"a.cnmt.xml": cnmt(original="0x0100000000010000")}), "another game")
-        self.refused(UPDATE, "u.nsz", nsp({"p.ncz": b"x"}), "compressed")
+        self.assertRegex(gamefiles.check(UPDATE, self.file("u.nsz", nsp({"a.cnmt.xml": cnmt(), "p.ncz": ncz()}))),
+                         r"^Update 13\.0\.5  ·  .*compressed: unpacked on this PC first, to \d+ KB$")
+        self.refused(UPDATE, "u.nsz", nsp({"p.ncz": b"x"}), "damaged")
         self.refused(UPDATE, "u.nsp", b"PK\3\4", "not an .nsp")
         self.refused(UPDATE, "u.nsp", nsp({"p.nca": b"x" * 100})[:-50], "not whole")
 

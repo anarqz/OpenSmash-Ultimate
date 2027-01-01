@@ -112,8 +112,8 @@ These are external dependencies, not bundled implementations. Their own licenses
 | Dependency | Used for | How it's obtained |
 | :--- | :--- | :--- |
 | SDL3 | Controllers other than Xbox pads | Optional, the official Windows development package. |
-| PyCryptodome (`pycryptodomex`) | Reading game packages | `requirements.txt`. |
-| zstandard | Reading `data.arc` on Pythons older than 3.14 | `requirements.txt` (Python 3.14 has `compression.zstd` built in). |
+| PyCryptodome (`pycryptodomex`, BSD 2-Clause and public domain) | Reading game packages | `requirements.txt`. The PS5 setups (`SmashMP-PS5-Setup.exe`, `.AppImage`) carry it, to unpack a player's compressed package. |
+| zstandard (python-zstandard, BSD 3-Clause, with Zstandard, BSD) | Reading `data.arc` on Pythons older than 3.14 | `requirements.txt` (Python 3.14 has `compression.zstd` built in). The PS5 setups carry it too. |
 | Capstone, Unicorn | Disassembly and differential tests | `tests/requirements-dev.txt`, optional. |
 | vkd3d-shader (vkd3d 2.1, Wine project, LGPL-2.1-or-later) and SPIRV-Headers (Khronos, MIT) | The Linux build's HLSL to DXBC; on Windows, DXBC to SPIR-V for the Vulkan back end in development, linked statically when built | Downloaded and checked against their SHA-256 ([`tools/linux/install_linux.py`](tools/linux/install_linux.py); on Windows [`tools/vkd3d_lib.py`](tools/vkd3d_lib.py), optional), never checked in. A program linked with it carries LGPL-2.1 obligations when distributed. |
 | Discord Social SDK 1.10 (Discord Inc., the Discord Social SDK terms; the open-source parts inside it - function2 (BSL-1.0), jsoncpp, libuv, llhttp (MIT), minimp3 (CC0-1.0), uWebSockets (Apache-2.0), WebRTC, websocketpp - as its `License-Notices.txt` lists) | Sign-in with Discord and Rich Presence with Join (`runtime/net_discord.c`) | Never in the repository: a release puts `discord_partner_sdk.dll`, its notices (`discord_partner_sdk_notices.txt`) and the application's id (`discord.txt`) beside the program ([`tools/discord_fetch.py`](tools/discord_fetch.py), checked against its SHA-256); without them the game runs without Discord. |

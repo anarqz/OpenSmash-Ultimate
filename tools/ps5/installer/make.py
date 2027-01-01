@@ -9,7 +9,8 @@
     python tools/ps5/installer/make.py --check-zip ZIP      says whether a player zip may be attached to a release
 
 The setups hold no PS5 app and nothing of the game: they download the app from the release and check it against the
-release's SHA256SUMS. The .exe needs `pip install pyinstaller`; image/make_appimage.sh brings its own.
+release's SHA256SUMS. They do hold tools/nsz.py and what it needs (pycryptodomex, zstandard: requirements.txt), to unpack
+a player's compressed package (unpack.py). The .exe needs `pip install pyinstaller`; image/make_appimage.sh brings its own.
 """
 import argparse
 import hashlib
@@ -24,7 +25,8 @@ ROOT = HERE.parents[2]
 OUT = ROOT / "build/ps5-setup"
 WORK, DIST = OUT / "work", OUT / "dist"
 ICON = ROOT / "tools/ps5/launcher/branding/icon0.png"
-MODULES = ("app", "console", "desktop", "gamefiles", "playerzip", "release")
+MODULES = ("app", "console", "desktop", "gamefiles", "playerzip", "release", "unpack")
+TOOLS = ("nsz", "aes_ctr", "objcache", "patient")       # tools/nsz.py and the modules of tools/ it imports
 sys.path.insert(0, str(HERE))
 import playerzip  # noqa: E402
 
@@ -54,8 +56,13 @@ def windows(tag: str | None) -> None:
     data = [(ICON, "art"), (ROOT / "LICENSE", ".")]
     if f := release_file(tag):
         data.append((f, "."))
+    lib = WORK / "tools"        # copies: tools/ itself has a gamefiles.py, which must not take the setup's place
+    lib.mkdir(exist_ok=True)
+    for m in TOOLS:
+        shutil.copy2(ROOT / "tools" / f"{m}.py", lib)
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--log-level", "WARN", "--onefile", "--windowed",
                     "--name", "SmashMP-PS5-Setup", "--icon", str(icon()), "--exclude-module", "PIL", "--exclude-module", "numpy",
+                    "--paths", str(lib), *(x for m in TOOLS for x in ("--hidden-import", m)),
                     *(x for f, to in data for x in ("--add-data", f"{f};{to}")),
                     "--distpath", str(DIST), "--workpath", str(WORK), "--specpath", str(WORK), str(HERE / "app.py")], check=True)
 

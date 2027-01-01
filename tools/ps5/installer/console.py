@@ -4,7 +4,7 @@ Files go over the console's FTP server (ftpsrv, port 2121; other loaders use 133
 app folder to the home screen, is driven over its HTTP API (port 10101). Python's standard library only.
 
 SmashMP is a loose app folder, /data/homebrew/PPSA96505 (the folder tools/ps5/launcher/app.c reads as /app0). The player's
-own files live in it too: the game card image, the update, prod.keys, dlc/, "SSU Log", and the settings the launcher reads
+own files live in it too: the base game, the update, prod.keys, dlc/, "SSU Log", and the settings the launcher reads
 beside eboot.bin. The console's build, saves and mods are in /data/opensmash, which this never touches.
 
 Nothing of the player's is deleted. An update replaces only the files that SmashMP's zip holds, and deletes only files that
@@ -245,12 +245,16 @@ class ShadowMount:
 # ----- the player's game files, as the launcher finds them in the app folder (launch_setup.backup_paths, addons._sources)
 
 BASE, UPDATE, KEYS, ADDON = "base", "update", "keys", "dlc"
+BASE_FLOOR = 8 << 30        # a package this big is the base game (13.6 GB), not its 13.0.5 update (3.7 GB)
 
 
-def kind_of(name: str) -> str | None:
-    """Which of the player's files a file at the top of the app folder is, None for none of them."""
+def kind_of(name: str, size: int) -> str | None:
+    """Which of the player's files a file at the top of the app folder is, None for none of them. The base game and the
+    update are both packages: a listing tells them apart by their sizes alone."""
     n = name.lower()
-    return BASE if n.endswith(".xci") else UPDATE if n.endswith((".nsp", ".nsz")) else KEYS if n == "prod.keys" else None
+    if n.endswith((".nsp", ".nsz")):
+        return BASE if size >= BASE_FLOOR else UPDATE
+    return BASE if n.endswith(".xci") else KEYS if n == "prod.keys" else None
 
 
 @dataclass
@@ -279,7 +283,7 @@ class GameFiles:
 class Send:
     """One of the player's files to put in the app folder."""
     kind: str
-    src: object             # an open binary file
+    src: object             # an open binary file, or what seeks and reads as one (unpack.Plain)
     name: str               # its name on the PS5 (prod.keys for the keys)
     size: int
 
@@ -381,7 +385,7 @@ class Console:
     def game_files(f: Ftp) -> GameFiles:
         g = GameFiles()
         for name, size, is_dir in f.list(APP) or []:
-            kind = None if is_dir else kind_of(name)
+            kind = None if is_dir else kind_of(name, size or 0)
             if kind == KEYS:
                 g.keys = RemoteFile(f"{APP}/{name}", size or 0)
             elif kind:
@@ -477,6 +481,7 @@ class Console:
         total = sum(i.size for i, _ in plan)
         done = 0
         for item, path in plan:
+            item.src.seek(0)        # a copy that is made when first read is made now, not while the PS5 waits for it
             self._send_part(item.src, item.size, path + ".part", lambda n, _t, d=done: progress(d + n, total), cancel)
             f = self.ftp()
             try:

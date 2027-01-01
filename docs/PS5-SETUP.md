@@ -15,9 +15,11 @@ The source is in [`tools/ps5/installer/`](../tools/ps5/installer). It follows MK
 - A PC on the same network, with Windows 10 or newer, or Linux (glibc 2.35 or newer: Ubuntu 22.04, Debian 12, SteamOS 3.5,
   Fedora 36 and newer). It needs no Python.
 - Your own copy of Super Smash Bros. Ultimate:
-  - the game as a **game card image (.xci)**. SSU reads the base game from an .xci only. An .xcz must be decompressed first.
-  - the **13.0.5 update (.nsp)**. An .nsz works only if its program is not compressed. If the setup says it is compressed,
-    turn it back into an .nsp (for example with `nsz -D`).
+  - the **base game**, as a game card image (.xci) or a package (.nsp or .nsz). An .xcz must be decompressed first.
+  - the **13.0.5 update**, as an .nsp or .nsz.
+  - A compressed package (.nsz) is unpacked on the PC before it is sent, because the PS5 reads these files in place.
+    That takes a few minutes and as much free disk space on the PC as the unpacked file (about 14 GB for the base
+    game, 4 GB for the update). The setup deletes its copy when the installation is done.
   - **prod.keys**, the keys of your own Switch.
   - **DLC** if you have it (optional): .nsp, .nsz, .zip or .7z.
 
@@ -26,8 +28,8 @@ The source is in [`tools/ps5/installer/`](../tools/ps5/installer). It follows MK
 1. **Your PS5.** Type the PS5's IP address (Settings > Network > Connection Status > View Connection Status) and press
    Connect. The setup shows what is on the PS5 now.
 2. **Your game.** Choose your files. What is on the PS5 already needs nothing. The setup checks each file as far as it
-   cheaply can: that the .xci is a game card image, that the update is 13.0.5 (when the .nsp says), and that prod.keys has
-   the keys SSU uses. It never shows or logs what is in prod.keys.
+   cheaply can: that the base game is a game card image or a package, that the update is 13.0.5 (when the package
+   says), and that prod.keys has the keys SSU uses. It never shows or logs what is in prod.keys.
 3. **Install.** The setup downloads SmashMP, sends your files and SmashMP's files, and has ShadowMountPlus add the title. If
    the game is open on the PS5, it asks you to close it first and waits.
 4. **Play.** Open SmashStation Ultimate on the PS5. The first start builds the game from your files and takes a long time.
@@ -41,7 +43,7 @@ Everything goes in `/data/homebrew/PPSA96505/`, the folder ShadowMountPlus runs 
 | What | Where |
 |---|---|
 | SmashMP's app (eboot.bin, sce_sys/, fonts, licenses...) | `/data/homebrew/PPSA96505/` |
-| your game card image and update | `/data/homebrew/PPSA96505/`, under their own names |
+| your base game and update (an .nsz as the .nsp it was unpacked to) | `/data/homebrew/PPSA96505/`, under their own names |
 | prod.keys | `/data/homebrew/PPSA96505/prod.keys` |
 | DLC | `/data/homebrew/PPSA96505/dlc/` |
 | what this setup installed | `/data/homebrew/PPSA96505/smashmp-setup.json` |
@@ -56,7 +58,7 @@ already (by size; prod.keys by its contents), and SmashMP's files only when the 
 
 Nothing of yours is deleted. The setup replaces only the files that SmashMP's app holds, and deletes only files that an
 earlier SmashMP put there and the new one no longer has. Your game files, DLC, `SSU Log/`, `opensmash-paths.json`,
-`opensmash-build.json` and anything else in the folder stay. If you choose another game card image, update or prod.keys
+`opensmash-build.json` and anything else in the folder stay. If you choose another base game, update or prod.keys
 than the one on the PS5, the old one is renamed to end in `.old`, so that SSU does not see two. Delete those when you like.
 
 A transfer that stops (a closed window, a network problem) goes on where it stopped the next time.
@@ -114,7 +116,7 @@ adds them to the draft before publishing it:
    python tools/ps5/installer/make.py --check-zip FILE.zip     # the same check of a zip made elsewhere
    ```
 4. **Make the setups** on Windows, with WSL and podman in it for the AppImage (`pip install pyinstaller` in the Python
-   that runs it). They go in `build/ps5-setup/dist/`:
+   that runs it, which also needs `requirements.txt`: the setups carry `tools/nsz.py`, pycryptodomex and zstandard). They go in `build/ps5-setup/dist/`:
 
    ```sh
    python tools/ps5/installer/make.py              # both; --windows or --linux for one
@@ -151,10 +153,14 @@ python tools/ps5/installer/app.py --shots DIR         # a picture of each page (
 | `console.py` | the PS5: FTP, ShadowMountPlus's API, what is installed, sending and replacing files |
 | `release.py` | finds the release, downloads the app (going on where it stopped), checks its SHA-256 |
 | `playerzip.py` | reads the app zip, and refuses one with game files or private build files |
-| `gamefiles.py` | checks the player's .xci, .nsp, prod.keys and DLC on the PC |
+| `gamefiles.py` | checks the player's base game, update, prod.keys and DLC on the PC |
+| `unpack.py` | makes a compressed base game or update (.nsz) a plain .nsp before it is sent, with `tools/nsz.py` |
 | `desktop.py` | what differs between Windows and Linux: file dialog, no sleep, one window, fonts |
 | `make.py`, `image/make_appimage.sh` | the .exe, the .AppImage and the release's app zip |
 
-Not yet tried on a PS5: ShadowMountPlus's handling of a loose app folder through its API (`games/unmount` and the
-`path` it reports for the title), and ftpsrv's answers for the app's file names. The tests use a fake PS5 that behaves
-like ftpsrv and ShadowMountPlus do for MKWRecompMP.
+On the PS5 a package is the base game when it is 8 GB or bigger, and the update when it is smaller (`console.kind_of`):
+a file listing has nothing else to tell them apart.
+
+Not yet tried on a PS5: the base game read from an .nsp, ShadowMountPlus's handling of a loose app folder through its
+API (`games/unmount` and the `path` it reports for the title), and ftpsrv's answers for the app's file names. The tests
+use a fake PS5 that behaves like ftpsrv and ShadowMountPlus do for MKWRecompMP.
