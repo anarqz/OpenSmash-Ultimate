@@ -36,9 +36,9 @@ class InfinityManifest(unittest.TestCase):
         self.assertTrue(opensmash['sign_in']['ticket_file'].endswith('.ticket'))
 
     def test_the_launcher_it_needs_has_the_network_choice(self):
-        # (Infinity Launcher 0.4.11: the Online network setting, the OpenSmash sign-in and the setup's optional switches)
+        # (Infinity Launcher 0.4.12: the Online network setting, other_servers' OpenSmash sign-in, the setup's optional switches)
         version = tuple(int(n) for n in MANIFEST['min_launcher'].split('.'))
-        self.assertGreaterEqual(version, (0, 4, 11))
+        self.assertGreaterEqual(version, (0, 4, 12))
 
     def test_every_setting_writes_a_known_file(self):
         known = configs()
