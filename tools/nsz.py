@@ -348,26 +348,62 @@ class Split:
         return True
 
 
-def convert(src_path, out_path, log=_log, split=None):
+def plain_table(ents):
+    """(the names of an .nsz's entries in its plain copy, their string table, the size of the copy's header)."""
+    names = [n[:-4] + ".nca" if n.lower().endswith(".ncz") else n for n, _o, _s in ents]
+    strings = b"".join(n.encode() + b"\0" for n in names)
+    strings += b"\0" * ((-(16 + 24 * len(names) + len(strings))) % 0x20)
+    return names, strings, 16 + 24 * len(names) + len(strings)
+
+
+def plain_size(src_path):
+    """The size of the plain .nsp convert makes of this .nsz, from its tables alone: an NCZ's NCA ends where its
+    last section does. (tools/ps5/installer: what the copy takes on the disk and on the PS5, before it is made.)"""
+    with open(src_path, "rb") as src:
+        ents = pfs0(src)
+        size = plain_table(ents)[2]
+        for name, off, n in ents:
+            if name.lower().endswith(".ncz"):
+                src.seek(off + 0x4000)
+                magic, count = struct.unpack("<8sQ", src.read(16))
+                if magic != b"NCZSECTN" or not 0 < count <= 1 << 18:
+                    raise ValueError("no NCZSECTN after the NCA header")
+                n = max(o + s for o, s in struct.iter_unpack("<QQ48x", src.read(64 * count)))
+            size += n
+    return size
+
+
+class Watched:
+    """The copy being written, which says how far it is: watch(bytes written so far), which may raise to stop it."""
+    def __init__(self, f, watch):
+        self.f, self.watch, self.seek, self.tell, self.done = f, watch, f.seek, f.tell, 0
+
+    def write(self, data):
+        self.f.write(data)
+        self.done = max(self.done, self.f.tell())   # (the table is written last, at the start)
+        self.watch(self.done)
+
+
+def convert(src_path, out_path, log=_log, split=None, watch=None):
     """A plain .nsp of the .nsz at src_path, at out_path (written as out_path.partial first). The header goes first
     with room for its table (the names are known before the sizes), the entries after it, and the table is written
     in at the end: the NCAs were written whole to a .body file and copied behind the header (3.9 GB written twice).
-    split: (an .ncz's name, the end of its section to keep decrypted), for a split copy where the disk can hold one."""
+    split: (an .ncz's name, the end of its section to keep decrypted), for a split copy where the disk can hold one.
+    watch: Watched's."""
     partial, body, kept = out_path + ".partial", out_path + ".body", None
     for old in (out_path + ".split", body, out_path + ".tail"):
         if os.path.exists(old):
             os.remove(old)
     with open(src_path, "rb") as src:
         ents = pfs0(src)
-        names = [n[:-4] + ".nca" if n.lower().endswith(".ncz") else n for n, _o, _s in ents]
-        strings = b"".join(n.encode() + b"\0" for n in names)
-        strings += b"\0" * ((-(16 + 24 * len(names) + len(strings))) % 0x20)
-        head = 16 + 24 * len(names) + len(strings)
+        names, strings, head = plain_table(ents)
         out_ents = []
         with open(partial, "wb") as out:
-            out.write(bytes(head))
             if split and not make_sparse(out):
                 split = None
+            if watch:
+                out = Watched(out, watch)
+            out.write(bytes(head))
             for (name, off, size), new_name in zip(ents, names):
                 at = out.tell() - head
                 if split and name == split[0]:
@@ -381,6 +417,8 @@ def convert(src_path, out_path, log=_log, split=None):
                     left = size
                     while left:
                         b = src.read(min(CHUNK, left))
+                        if not b:     # (a copy cut short: this went on for ever, writing nothing)
+                            raise ValueError("%s: the package ends early" % os.path.basename(src_path))
                         out.write(b)
                         left -= len(b)
                     n = size
@@ -416,10 +454,11 @@ def _boot():
         return ""
 
 
-def plain_nsp(nsz_path, cache=CACHE, log=_log, split=None):
+def plain_nsp(nsz_path, cache=CACHE, log=_log, split=None, watch=None):
     """The plain .nsp for an .nsz: dump/nsz/<name>.nsp, made now unless it is there from this
     very .nsz (its size and time, in <name>.nsp.src; a split copy's says "split" too, so that an older OpenSmash's
-    tools, which can't read one, make their own). split: what gives convert's, asked when the copy is to be made."""
+    tools, which can't read one, make their own). split: what gives convert's, asked when the copy is to be made.
+    watch: convert's."""
     os.makedirs(cache, exist_ok=True)
     out = os.path.join(cache, os.path.splitext(os.path.basename(nsz_path))[0] + ".nsp")
     stamp = out + ".src"
@@ -437,7 +476,7 @@ def plain_nsp(nsz_path, cache=CACHE, log=_log, split=None):
     if os.path.exists(stamp):   # (the copy is about to change)
         os.remove(stamp)
     log("  %s: compressed (.nsz); making a plain copy in dump\\nsz (once, a few minutes)" % os.path.basename(nsz_path))
-    convert(nsz_path, out, log, split() if split else None)
+    convert(nsz_path, out, log, split() if split else None, watch)
     with open(stamp, "w", encoding="utf-8") as f:
         f.write((want_split if os.path.exists(out + ".split") else want) + "\n")
     return out

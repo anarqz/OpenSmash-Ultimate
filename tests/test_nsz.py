@@ -98,6 +98,29 @@ class NszTests(unittest.TestCase):
                 self.assertEqual(sorted(got), ['abcd.nca', 't.tik'], blocks)
                 self.assertEqual(got['abcd.nca'], nca_bytes(), 'the NCA, %s' % ('blocks' if blocks else 'one stream'))
                 self.assertEqual(got['t.tik'], tik)
+                self.assertEqual(nsz.plain_size(src), os.path.getsize(out))   # (known before the copy is made)
+
+    def test_watched_and_cut_short(self):
+        """watch hears how far the copy is and may stop it; a package that ends early is an error, not a loop for ever."""
+        with tempfile.TemporaryDirectory(prefix='nsztest ') as d:
+            src, out = os.path.join(d, 'game.nsz'), os.path.join(d, 'game.nsp')
+            whole = pfs0([('abcd.ncz', ncz_bytes(False)), ('t.tik', bytes(512))])
+            with open(src, 'wb') as f:
+                f.write(whole)
+            seen = []
+            nsz.convert(src, out, log=lambda line: None, watch=seen.append)
+            self.assertEqual(seen, sorted(seen))
+            self.assertEqual(seen[-1], os.path.getsize(out))
+
+            def stop(done):
+                raise KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                nsz.convert(src, out + '2', log=lambda line: None, watch=stop)
+            self.assertFalse(os.path.exists(out + '2'))
+            with open(src, 'wb') as f:
+                f.write(whole[:-100])
+            with self.assertRaisesRegex(ValueError, 'ends early'):
+                nsz.convert(src, out + '3', log=lambda line: None)
 
     def test_beside(self):
         """What is made ahead comes in order and whole; an error where it is made, or where it is used, ends both."""
