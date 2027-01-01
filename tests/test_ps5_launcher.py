@@ -201,7 +201,9 @@ class LauncherTests(unittest.TestCase):
         # Compile the real count/list entry points with a one-thread host and
         # synthetic output buffer. Reopen in a fresh process for each scan.
         source = (PS5.parents[1] / "runtime/hle_env.c").read_text()
-        code = source[source.index("enum { AOC_END"):source.index("HLE(_ZN2nn3pdm30Query")]
+        # The PS5 side of the file, which the PC player shares: from the #ifdef that opens it.
+        start = source.rindex("#ifdef __PROSPERO__", 0, source.index("enum { AOC_END"))
+        code = source[start:source.index("HLE(_ZN2nn3pdm30Query")]
         harness = r'''
             #include <stdio.h>
             #include <stdlib.h>
@@ -217,6 +219,8 @@ class LauncherTests(unittest.TestCase):
             #define HLE(name) static void name(Cpu *c)
             static void st32(uintptr_t p, u32 v) { *(u32 *)p = v; }
             static char *rt_data_dir;
+            #define __PROSPERO__ 1
+            static void ps5_note(const char *s) { (void)s; }
         ''' + code + r'''
             int main(int argc, char **argv) {
                 assert(argc == 3);
