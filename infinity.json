@@ -2,6 +2,7 @@
   "format": 1,
   "stage": "beta",
   "channel": "official",
+  "min_launcher": "0.4.11",
   "name": "Super Smash Bros. Ultimate",
   "short_name": "Smash Ultimate",
   "about": "Everyone is here, now natively on your PC. OpenSmash rebuilds Super Smash Bros. Ultimate into a program made for your computer, with no emulator.",
@@ -41,6 +42,37 @@
   "setup_minutes": 45,
   "update_minutes": 1,
   "update_rebuilds": true,
+  "other_servers": {
+    "setting": "online_network",
+    "infinity": "infinity",
+    "since": "0.8.0",
+    "list": [
+      {
+        "value": "opensmash",
+        "name": "OpenSmash",
+        "env": {
+          "SSBU_ONLINE_TICKET_FILE": "{ticket_file}",
+          "SSBU_NET_RELAY": "auto"
+        },
+        "sign_in": {
+          "page": "https://account.opensmashultimate.com/launcher?port={port}&state={state}&provider=discord",
+          "account_page": "https://account.opensmashultimate.com/account",
+          "refresh": "https://gnufjvqwynxmudpgrded.supabase.co/auth/v1/token?grant_type=refresh_token",
+          "sign_out": "https://gnufjvqwynxmudpgrded.supabase.co/auth/v1/logout?scope=local",
+          "ticket": "https://gnufjvqwynxmudpgrded.supabase.co/rest/v1/rpc/lobby_ticket",
+          "ticket_format": "{account}|{name}|{expires}|{issued}.{signature}",
+          "ticket_file": "{install}/build/cache/online.ticket",
+          "headers": {
+            "apikey": "sb_publishable_v5DkzLiVBpTnDMy6BdpI7A_rqZSSQWz"
+          }
+        }
+      },
+      {
+        "value": "offline",
+        "offline": true
+      }
+    ]
+  },
   "options": {
     "config": [
       {

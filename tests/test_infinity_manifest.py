@@ -23,6 +23,23 @@ def settings():
 
 
 class InfinityManifest(unittest.TestCase):
+    def test_other_servers_are_the_online_networks_choices(self):
+        # (Infinity Launcher's "other_servers": the setting's value for Infinity, and one entry for every other choice)
+        other = MANIFEST['other_servers']
+        network = next(s for s in settings() if s['id'] == other['setting'])
+        values = {v for c in network['choices'] for v in c['set'].values()}
+        self.assertEqual(values, {other['infinity']} | {e['value'] for e in other['list']})
+        opensmash = next(e for e in other['list'] if e['value'] == 'opensmash')
+        # (the game's no-ticket path: runtime/net_relay.c reads SSBU_ONLINE_TICKET_FILE; auto is OpenSmash's own lobby)
+        self.assertEqual(opensmash['env'], {'SSBU_ONLINE_TICKET_FILE': '{ticket_file}', 'SSBU_NET_RELAY': 'auto'})
+        self.assertIn('SSBU_ONLINE_TICKET_FILE', read('runtime/net_relay.c') + read('runtime/net_discord_core.c'))
+        self.assertTrue(opensmash['sign_in']['ticket_file'].endswith('.ticket'))
+
+    def test_the_launcher_it_needs_has_the_network_choice(self):
+        # (Infinity Launcher 0.4.11: the Online network setting, the OpenSmash sign-in and the setup's optional switches)
+        version = tuple(int(n) for n in MANIFEST['min_launcher'].split('.'))
+        self.assertGreaterEqual(version, (0, 4, 11))
+
     def test_every_setting_writes_a_known_file(self):
         known = configs()
         for s in settings():
