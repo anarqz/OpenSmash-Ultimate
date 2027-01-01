@@ -22,7 +22,7 @@ def partition(name, payload):
     return struct.pack("<4sIII", b"HFS0", 1, len(strings), 0) + entry + strings + payload
 
 
-def sample(title=TITLE, data_offset=0x100):
+def base_program(title=TITLE, data_offset=0x100):
     program = bytearray(0x1000)
     program[0x200:0x204] = b"NCA3"
     struct.pack_into("<QQ", program, 0x208, len(program), title)
@@ -30,6 +30,11 @@ def sample(title=TITLE, data_offset=0x100):
     program[0x403:0x405] = bytes((3, 1))
     struct.pack_into("<QQ", program, 0x400 + 0x18 + 5 * 0x18, 0, 0x400)
     struct.pack_into("<10Q", program, 0xc00, 80, 80, 4, 84, 24, 108, 4, 112, 32, data_offset)
+    return bytes(program)
+
+
+def sample(title=TITLE, data_offset=0x100):
+    program = base_program(title, data_offset)
     card = bytearray(0x200)
     card[0x100:0x104] = b"HEAD"
     struct.pack_into("<Q", card, 0x130, len(card))

@@ -77,7 +77,7 @@ UPDATE_HELP = {
     "new": ("Update newer than 13.0.5", "SSU requires the Smash 13.0.5 .nsp. Press X to retry."),
     "keys": ("Cannot open update metadata", "Check prod.keys beside eboot.bin and the update transfer."),
     "program missing": ("Update program missing", "Use the full 13.0.5 .nsp with its program and metadata."),
-    "compressed": ("Compressed update program", "Use the uncompressed 13.0.5 update .nsp. Press X to retry."),
+    "compressed": ("Compressed update program", "Unpack the .nsz to an .nsp on a PC. The SmashMP setup does it."),
     "ambiguous": ("Multiple update entries", "Keep one complete 13.0.5 update beside eboot.bin."),
 }
 
@@ -129,24 +129,49 @@ def _find_update(paths, root, log=False):
     return (VERIFIED, choice) if choice else (UPDATE_HELP[failure][0], None)
 
 
-def inspect_inputs(root="/app0", check_prepared=True):
-    base = "Add the extracted .xci game backup"
-    program = program_status(root)[0] if check_prepared else "Checking the update"
-    paths = list(backup_paths(root))
-    for path in paths:
-        if not path.lower().endswith(".xci"):
-            continue
+BASE_MISSING = "Add your .xci or .nsp game backup"
+BASE_LOCATED = {"card": "Game card image located", "package": "Game package located"}
+# Status of a backup that cannot be used as it is, and what the player can do about it.
+BASE_HELP = {
+    "invalid": ("Invalid game card image", "Check the transfer of your .xci. Press X to retry."),
+    "compressed": ("Compressed game package", "Unpack the .nsz to an .nsp on a PC. The SmashMP setup does it."),
+    "keys": ("Cannot open game package", "Check prod.keys beside eboot.bin and the game transfer."),
+    "unreadable": ("Could not read game backup", "Check the file transfer and folder access. Press X to retry."),
+}
+
+
+def _find_base(paths, root):
+    from archive_program import personal_keys
+    from game_card import base_kind, base_paths
+    keys = None
+
+    def load_keys():
+        nonlocal keys
+        if keys is None:
+            keys = personal_keys(root, paths)
+        return keys
+
+    status = BASE_MISSING
+    for path in base_paths(paths):
+        ext = path[-4:].lower()
         try:
             with reader(path) as stream:
-                stream.seek(0x100)
-                if stream.read(4) == b"HEAD":
-                    base = "Game card image located"
-                    report(f"Read .xci metadata from a {stream.seek(0, 2)}-byte file")
-                    break
-                base = "Invalid game card image"
-        except (OSError, ValueError, struct.error):
-            report("Reading .xci metadata failed")
-            base = "Could not read game backup"
+                kind = base_kind(path, stream, load_keys)
+                if kind in BASE_LOCATED:
+                    report(f"Read {ext} metadata from a {stream.seek(0, 2)}-byte file")
+                    return BASE_LOCATED[kind]
+        except (OSError, ValueError, IndexError, struct.error, SystemExit, NotImplementedError, OverflowError) as error:
+            report(f"Reading {ext} metadata failed")
+            kind = "keys" if isinstance(error, SystemExit) else "unreadable"
+        if kind:
+            status = BASE_HELP[kind][0]
+    return status
+
+
+def inspect_inputs(root="/app0", check_prepared=True):
+    program = program_status(root)[0] if check_prepared else "Checking the update"
+    paths = list(backup_paths(root))
+    base = _find_base(paths, root)
     update, _ = _find_update(paths, root, log=True)
     return base, update, program
 
@@ -214,10 +239,10 @@ def player_filesystem(root="/app0", compile_entry=False, with_mods=True):
     # That reader must never rewrite the live add-on list or roster.
     if with_mods:
         _scan_optional_dlc(root, paths, keys, os.environ.get("SSU_PLAYER_DIR", "/data/opensmash/build/13.0.5/player"))
-    with reader(path) as update, open_card(paths) as card:
+    with reader(path) as update, open_card(paths, keys) as card:
         if card is None:
-            raise ValueError("Place the extracted .xci beside the app")
-        report("Player opened the extracted XCI for direct reads")
+            raise ValueError("Place your Smash .xci or .nsp beside the app")
+        report("Player opened the %s for direct reads" % ("extracted XCI" if card.name.lower().endswith(".xci") else "base NSP"))
         archive = UpdateExeFS(update, program, keys)
         if with_mods:
             try:
@@ -247,8 +272,10 @@ def player_filesystem(root="/app0", compile_entry=False, with_mods=True):
 
 
 def build_from_backup(base_status, update_status, root="/app0", folder="/data/opensmash/build/13.0.5", *, full=False):
-    if base_status != "Game card image located":
-        return "Game executable pending", "Place the extracted Smash .xci beside the app"
+    if base_status not in BASE_LOCATED.values():
+        action = next((action for status, action in BASE_HELP.values() if status == base_status),
+                      "Place your Smash .xci or .nsp beside the app")
+        return "Game executable pending", action
     if update_status != VERIFIED:
         for status, action in UPDATE_HELP.values():
             if update_status == status:

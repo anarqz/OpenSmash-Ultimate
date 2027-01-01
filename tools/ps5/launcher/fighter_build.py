@@ -322,9 +322,9 @@ def build_stock(priority, paths, keys, archive, folder, compiler, abi):
     imports = recomp.hook_imports(boot)
     boot_hash = compiler.sha256(json.dumps(hashes, sort_keys=True).encode()).hex()
     del boot, raw
-    with open_card(paths) as card:
+    with open_card(paths, keys) as card:
         if card is None:
-            raise ValueError("The fighter build requires the extracted game card")
+            raise ValueError("The fighter build requires the game backup (.xci or .nsp)")
         base, _ = card_filesystem(card, keys)
         with open_updated_image(card, base, archive.section.nca, compiler) as image:
             index = fighter_index(image, resource_info(image, compiler), compiler)

@@ -109,7 +109,7 @@ def _common(archive, selected_paths, keys, native, cache, abi, stock):
     if saved:
         return saved
     native.progress("Compiling shared fighter hooks")
-    with open_card(selected_paths) as card:
+    with open_card(selected_paths, keys) as card:
         fs, _ = card_filesystem(card, keys)
         with open_updated_image(card, fs, archive.section.nca, native) as image:
             index = fighter_index(image, resource_info(image, native), native)

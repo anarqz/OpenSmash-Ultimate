@@ -5,11 +5,11 @@ import time
 from io import BytesIO
 
 from archive_program import package_tickets
-from game_card import secure_files
+from game_card import content_files
 from game_version import MAIN_BUILD_ID, UPDATE_TITLE_VERSION
 from launch_io import dlc_label, file_digest, native, reader, report
 from nca import Nca, addon_line, addon_record, pfs0_entries
-from patch_metadata import TITLE, embedded_records, package_entries
+from patch_metadata import TITLE, embedded_records
 from startup_build import write_atomic
 from unlock_all import LAYOUTS, SAVE, unlock, validate_fighter_save
 
@@ -125,10 +125,7 @@ def apply_base_roster(save_root, archive):
 
 def package_addons(path, keys, payload=None):
     with (reader(path) if payload is None else BytesIO(payload)) as stream:
-        if path.lower().endswith(".xci"):
-            entries = [(name, off, size) for name, (off, size) in secure_files(stream).items()]
-        else:
-            entries = package_entries(stream, stream.seek(0, 2))
+        entries = content_files(stream)
         tickets = package_tickets(stream, entries)
         for name, off, size in entries:
             if not name.lower().endswith(".cnmt.nca"):

@@ -43,7 +43,7 @@ _EVENTS = re.compile("|".join((
     r"Reused verified linked image, \d+ bytes",
     r"Console linker received all three game modules and \d+ stock modules",
     r"Console player linked and verified\. Roster count \d+\.",
-    r"Player opened the extracted XCI for direct reads",
+    r"Player opened the (?:extracted XCI|base NSP) for direct reads",
     r"Player opened data\.arc from the selected backup and update \(\d+ bytes\)",
     r"Player can resolve \d+ native SDK exports by name",
     r"Resource cache (?:could not open|read failed|write failed) \(error \d+\)",

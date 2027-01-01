@@ -687,7 +687,7 @@ class LauncherTests(unittest.TestCase):
             (root / "opensmash-paths.json").write_text('{"files":123}')
             with patch.object(launch_setup.os, "listdir", side_effect=PermissionError("unreadable directory")):
                 self.assertEqual(launch_setup.inspect_inputs(temp), (
-                    "Add the extracted .xci game backup", "Add the 13.0.5 update", "Version 13.0.5 identified"))
+                    "Add your .xci or .nsp game backup", "Add the 13.0.5 update", "Version 13.0.5 identified"))
 
     def test_console_reads_only_the_extracted_game_card(self):
         from game_card import open_card

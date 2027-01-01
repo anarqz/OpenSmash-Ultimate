@@ -78,7 +78,7 @@ export OPENSMASH_TEST_PS5_KIT="$KIT"
 export PYTHONPATH="$PWD/tests:$PYTHONPATH"
 python -m unittest \
   test_ps5_cache_compat test_ps5_link_window test_ps5_services test_ps5_mod_params \
-  test_ps5_prompts test_ps5_update_detection \
+  test_ps5_prompts test_ps5_update_detection test_ps5_base_package \
   test_ps5_launcher test_ps5_fighter_outline test_ps5_game_card test_ps5_revisions \
   test_mod_switch.Headers test_ps5_full_program test_ps5_unit_queue \
   test_ps5_standalone test_gpu_hotpaths test_ps5_texture_samples \
@@ -209,6 +209,6 @@ If the player fails to start after the build has finished, include the **Player 
 
 Only the new sessions marked **Filtered diagnostics** use the restricted logger. Earlier logs remain unchanged. Check user-chosen DLC names for personal information before sharing any files.
 
-The launcher and player both scan optional DLC. Test loose packages, a deflated ZIP and a solid 7z, including subfolders and Unicode filenames. Check the package counts and final add-on count in `PPSA96505/SSU Log/launch.log`. A damaged archive should leave the last complete add-on list intact. Keep the base game and update extracted for direct reads.
+The launcher and player both scan optional DLC. Test loose packages, a deflated ZIP and a solid 7z, including subfolders and Unicode filenames. Check the package counts and final add-on count in `PPSA96505/SSU Log/launch.log`. A damaged archive should leave the last complete add-on list intact. Keep the base game and update extracted for direct reads: the base as an `.xci` or an `.nsp`, the update as an `.nsp`. The launcher reads neither compressed (`.nsz`, `.xcz`); the PS5 setup unpacks an `.nsz` on the PC before it sends it ([PS5-SETUP.md](PS5-SETUP.md)).
 
 For a bug report, follow the [log and privacy instructions](../README.md#report-a-bug). See the [third-party notices](../NOTICE.md) for component credits and licensing.
