@@ -82,6 +82,13 @@ class InfinityManifest(unittest.TestCase):
         self.assertNotIn('OPENSMASH_RELEASE_TAG', json.dumps(RECOMP['prepare']))   # (prepare_env's v{version})
         self.assertEqual(MANIFEST['prepare_env']['OPENSMASH_RELEASE_TAG'], 'v{version}')
 
+    def test_the_zips_manifest_is_its_recomp_block(self):
+        """recomplauncher.json (the release zip's top, tools/make_recomplauncher_zip.py) says what infinity.json's recomp
+        says. After an edit of infinity.json: python -c "import json; m = json.load(open('infinity.json', encoding='utf-8'));
+        open('recomplauncher.json', 'w', encoding='utf-8', newline='\\n').write(json.dumps(m['recomp'], indent=2,
+        ensure_ascii=False) + '\\n')" """
+        self.assertEqual(json.loads(read('recomplauncher.json')), RECOMP)
+
 
 if __name__ == '__main__':
     unittest.main()
