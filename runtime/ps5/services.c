@@ -67,7 +67,7 @@ static void label(char *dst, size_t size, const char *text) {
 static DWORD WINAPI service_thread(void *unused) {
     (void)unused;
     int ok = run(page, argument);
-    if (ok && (!strcmp(page, "online") || !strcmp(page, "account")))
+    if (ok && (!strcmp(page, "online") || !strcmp(page, "account") || !strcmp(page, "overlay")))
         InterlockedExchange(&authenticated, 1);
     if (ok && !strcmp(page, "patch"))
         menu_toast("Saved. Close and reopen SmashStation Ultimate from PS5 Home to apply.");

@@ -817,14 +817,32 @@ class PlayerServices(unittest.TestCase):
             self.assertIsNone(launch_io.diagnostic(text))
         self.assertIn("synthetic-refresh-token", self.s.get_ticket.call_args.args)
 
+    def late_login(self):
+        """The player signs in during the session: the overlay (the touchpad), its account row. True: online."""
+        self.native.choose.side_effect = (
+            lambda title, rows, *rest: (self.s.X, 1) if title == "Online play" and not self.s.signin.called else (0, 0))
+        try:
+            return self.s.in_game("overlay")
+        finally:
+            self.native.choose.side_effect = None
+
     def test_unsigned_boot_no_prompt_cancel_and_retry(self):
         self.assertEqual(self.s.home(4), "ready")
         self.native.choose.assert_not_called()
+        self.native.choose.return_value = (0, 0)
         self.s.signin.assert_not_called()
         self.s.signin.side_effect = ["", "new"]
+        # The Online tile signs nobody in: it opens the overlay, whose account row does.
         self.assertFalse(self.s.in_game("online"))
+        self.assertEqual(self.native.choose.call_args.args[0], "Online play")
+        self.s.signin.assert_not_called()
+        self.assertFalse(self.late_login())   # (the account page left without a session)
+        self.s.signin.assert_called_once()
         self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "ready")
-        self.assertTrue(self.s.in_game("online"))
+        self.s.signin.reset_mock()
+        self.assertTrue(self.late_login())
+        self.assertTrue(self.s.in_game("online"))   # (the tile then plays, with no sign-in of its own)
+        self.s.signin.assert_called_once()
         self.s.get_ticket.assert_called_once_with("new")
         self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "online")
 
@@ -833,7 +851,12 @@ class PlayerServices(unittest.TestCase):
         self.s.get_ticket.side_effect = [self.s.SessionExpired(), self.s.SessionExpired(), ("Test player", 2000000000)]
         self.assertEqual(self.s.home(4), "ready")
         self.s.signin.assert_not_called()
-        self.assertTrue(self.s.in_game("online"))
+        # A session the account service no longer takes is forgotten, so the overlay offers the sign-in again.
+        forgotten = patch.object(self.s, "forget_opensmash", lambda: setattr(self.s.read_private, "return_value", ""))
+        self.native.choose.side_effect = lambda title, rows, *rest: (self.s.X, 1) if title == "Online play" else (0, 0)
+        with forgotten:
+            self.assertTrue(self.s.in_game("online"))
+        self.assertEqual(self.native.choose.call_args_list[1].args[1][1], "Sign in to OpenSmash (opens the PS5's browser)")
         self.s.signin.assert_called_once()
 
     def test_forced_patches_without_mods_are_reported_to_the_lobby(self):
@@ -872,7 +895,7 @@ class PlayerServices(unittest.TestCase):
         image = Mock()
         with patch.object(mods, "ModImage", return_value=image), mods.mount(None) as mounted:
             self.assertIs(mounted, image)
-            self.assertTrue(self.s.in_game("online"))
+            self.assertTrue(self.late_login())
             self.assertEqual(os.environ["SSU_ONLINE_MOD_SET"], "set-123")
             self.assertNotIn("SSU_LOCAL_MOD_SET", os.environ)
             self.assertNotIn("SSU_MOD_RULES", os.environ)
@@ -1064,7 +1087,7 @@ class PlayerServices(unittest.TestCase):
         self.assertEqual(sum(rel == "plugin.nro" for root, _ in roots for rel, _ in walk(root)), 2)
         with patch.object(mods, "ModImage", return_value=Mock()), mods.mount(None):
             self.assertEqual(os.environ["SSU_MATCHED_GAMEPLAY_SET"], "set-321")
-            self.assertTrue(self.s.in_game("online"))
+            self.assertTrue(self.late_login())
             self.assertFalse(mods._try_live(book, self.native))
         self.assertNotIn("SSU_MATCHED_GAMEPLAY_SET", os.environ)
         Path(chosen[0][1]).write_bytes(sample_plugin(3))
@@ -1098,7 +1121,7 @@ class PlayerServices(unittest.TestCase):
             with mods.mount(None):
                 self.assertEqual(os.environ["SSU_MOD_RULES"], "ice_ball_c01")
                 self.assertEqual(os.environ["SSU_MATCHED_GAMEPLAY_SET"], book["generation"])
-                self.assertTrue(self.s.in_game("online"))
+                self.assertTrue(self.late_login())
         self.assertNotIn("SSU_MOD_RULES", os.environ)
         for name in (original, "gb_" + mod_compat.PLUGINS[original]):
             self.assertEqual(mods._legacy_rule(book, [name], verify=True), "")

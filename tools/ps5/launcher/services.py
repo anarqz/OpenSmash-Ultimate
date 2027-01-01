@@ -116,55 +116,87 @@ def activate(refresh):
     return True
 
 
+def playing():
+    """The network this launch plays on (home chose it once: the game reads its lobby at start)."""
+    return os.environ.get("SSU_ONLINE_NETWORK", "opensmash")
+
+
+def session_online():
+    return os.environ.get("OPENSMASH_SESSION_MODE") == "online"
+
+
+SET_UP_FIRST = ("Set up online play first: choose your server and sign in here, then select Online again. "
+                "The touchpad opens this page at any time.")
+
+
 def online():
-    mode = os.environ.get("OPENSMASH_SESSION_MODE")
-    if mode == "online":
+    """The game's Online tile. It plays with the server and the sign-in of the overlay (the touchpad) and never signs
+    anyone in itself: with nobody signed in, the overlay opens and says what to do."""
+    if session_online():
         return True
     if not ACCOUNT:
         raise ValueError("Choose a local PS5 user to sign in.")
-    if mode != "ready":
+    if os.environ.get("OPENSMASH_SESSION_MODE") != "ready":
         import service_mods
         notice("Local play", _local_reason or service_mods.online_error())
         return False
-    if os.environ.get("SSU_ONLINE_NETWORK") == "infinity":
-        return infinity_online_page()
+    # (another server chosen for the next launch: the overlay says that one waits for a restart)
+    return connect() or overlay(SET_UP_FIRST if network() == playing() else "")
+
+
+def connect():
+    """Online on this launch's network with the account already signed in on this PS5; False when nobody is."""
+    if playing() == "infinity":
+        import infinity_online
+        if _infinity["io"].account()[0] != infinity_online.SIGNED_IN:
+            return False
+        status("Online", "Connecting to SmashMP")
+        return infinity_activate()
     saved = read_private("session")
-    if saved:
-        status("Online", "Checking your OpenSmash account")
-        try:
-            return activate(saved)
-        except SessionExpired:
-            pass
-    refresh = signin()
-    if not refresh:
+    if not saved:
         return False
-    status("Online", "Connecting to the OpenSmash lobby")
-    return activate(refresh)
+    status("Online", "Checking your OpenSmash account")
+    try:
+        return activate(saved)
+    except SessionExpired:
+        forget_opensmash()   # (the account row offers the sign-in again, not an account nobody can use)
+        return False
+
+
+def forget_opensmash():
+    """No OpenSmash session or ticket left on this PS5 (signed out, or a session the account service no longer takes)."""
+    for name in ("session", "lobby_ticket.txt"):
+        try:
+            os.remove(os.path.join(ACCOUNT, name))
+        except FileNotFoundError:
+            pass
 
 
 def account():
-    if os.environ.get("OPENSMASH_SESSION_MODE") != "online":
-        return online()
-    if os.environ.get("SSU_ONLINE_NETWORK") == "infinity":
-        return infinity_account_page()
-    press, i = menu("OpenSmash account", ["Regional lobbies", "Sign out on next launch", "Back"])
+    """Settings > Online's account row: the account of this launch's network, or its sign-in."""
+    if not ACCOUNT:
+        raise ValueError("Choose a local PS5 user to sign in.")
+    account_row(playing())
+    return session_online()
+
+
+def opensmash_account_page():
+    press, i = menu("OpenSmash account", ["Regional lobbies", "Sign out", "Back"])
     if press == X and i == 0:
         lobby_status()
     elif press == X and i == 1:
-        if menu("Sign out on next launch?", ["Stay signed in", "Forget account on this PS5"]) == (X, 1):
-            os.environ["OPENSMASH_SESSION_MODE"] = "ending"
-            for name in ("session", "lobby_ticket.txt"):
-                try:
-                    os.remove(os.path.join(ACCOUNT, name))
-                except FileNotFoundError:
-                    pass
-            notice("Account removed", "Close the game from PS5 Home to end this online session.")
-    return True
+        if menu("Sign out of OpenSmash?", ["Stay signed in", "Forget account on this PS5"]) == (X, 1):
+            online_here = session_online() and playing() == "opensmash"
+            if online_here:
+                os.environ["OPENSMASH_SESSION_MODE"] = "ending"
+            forget_opensmash()
+            notice("Account removed", "Close the game from PS5 Home to end this online session." if online_here else
+                   "You are signed out of OpenSmash on this PS5.")
 
 
 # ---- Online network: the OpenSmash servers, Infinity or none -------------------------------------------------------
-# Each PS5 user picks one in Settings > Online (the "network" page); it takes effect at the next launch, since the game
-# reads its lobby once. home() names the one in use in SSU_ONLINE_NETWORK for the settings menu.
+# Each PS5 user picks one in the overlay (the touchpad) or in Settings > Online (the "network" page); it takes effect at
+# the next launch, since the game reads its lobby once. home() names the one in use in SSU_ONLINE_NETWORK for the settings menu.
 NETWORKS = (("opensmash", "OpenSmash servers"), ("infinity", "Infinity"), ("offline", "Offline"))
 NETWORK_FILE = "online_network.txt"
 _local_reason = ""  # why this launch plays locally, when the chosen network could not be reached
@@ -212,16 +244,128 @@ def choose_network():
         return True
     write_private(NETWORK_FILE, keys[i] + "\n")
     native.log("Online network chosen: %s" % keys[i])
-    notice("Online network", "%s from the next launch. Close SSU from PS5 Home and open it again." % choices[i][1])
+    if keys[i] != playing():   # (back to the one this launch plays on: nothing to wait for)
+        notice("Online network", next_launch(keys[i]))
     return True
 
 
-def infinity_home(io):
+# ---- The overlay: the touchpad's page, as MKWRecompMP's PS5 port has one ---------------------------------------------
+# The server to play on and the sign-in for it, in one place. A sign-in never starts anywhere else: the game's Online
+# tile plays with what was set up here (online), or opens this page.
+def infinity_open():
+    """_infinity_io started for this PS5 user (once a process); its accounts.dat is kept in ACCOUNT: never log it."""
+    io = _infinity.get("io")
+    if io is None:
+        import infinity_online
+        io = infinity_io()
+        io.open(ACCOUNT, infinity_online.VERSION)
+        _infinity["io"] = io
+    return io
+
+
+def signed_in(chosen):
+    """(signed in, gamertag) on a network, with the account kept on this PS5. OpenSmash's name is not kept: ""."""
+    if chosen == "infinity":
+        import infinity_online
+        try:
+            state, name = infinity_open().account()[:2]
+        except (OSError, RuntimeError):
+            return False, ""
+        return state == infinity_online.SIGNED_IN, name
+    return chosen == "opensmash" and bool(read_private("session")), ""
+
+
+def next_launch(chosen):
+    return "%s from the next launch: close SSU from PS5 Home and open it again." % dict(NETWORKS)[chosen]
+
+
+def sign_in(chosen):
+    """Signs in to a network from the overlay: Infinity with a phone (the SDK's QR page), OpenSmash with its account
+    page, which only the PS5's browser can show. Online at once when this launch plays there and waits for it."""
+    live = chosen == playing() and os.environ.get("OPENSMASH_SESSION_MODE") == "ready"
+    if chosen == "infinity":
+        infinity_open()
+        if not infinity_page(sign_in=True):
+            return False
+        if live:
+            status("Online", "Connecting to SmashMP")
+            infinity_activate()
+    else:
+        refresh = signin()
+        if not refresh:
+            return False
+        status("Online", "Connecting to the OpenSmash lobby" if live else "Checking your OpenSmash account")
+        if live:
+            activate(refresh)
+        else:
+            get_ticket(refresh)   # (checks the account and keeps its session for the launch that plays there)
+    native.log("Signed in from the overlay: %s" % chosen)
+    if not live:
+        notice("Signed in", next_launch(chosen) if chosen != playing() else
+               _local_reason or "Close SSU from PS5 Home and open it again to play online.")
+    return True
+
+
+def account_row(chosen):
+    """The overlay's account row, chosen: the account's page when someone is signed in, the sign-in otherwise."""
+    if chosen == "offline":
+        return
+    if not signed_in(chosen)[0]:
+        sign_in(chosen)
+    elif chosen == "infinity":
+        infinity_page()
+    else:
+        opensmash_account_page()
+
+
+def overlay_state(chosen, account):
+    """What the overlay says under its rows: where the player stands, and what is left to do."""
+    if chosen != playing():
+        return next_launch(chosen)
+    if chosen == "offline":
+        return "Online play is off. Choose a server to play online."
+    if session_online():
+        return "You are online on %s." % dict(NETWORKS)[chosen]
+    if os.environ.get("OPENSMASH_SESSION_MODE") != "ready":
+        import service_mods
+        return _local_reason or service_mods.online_error()
+    return "Signed in. Select Online in the game to play." if account else "Sign in here, then select Online in the game."
+
+
+def overlay(message=""):
+    """The touchpad's page: the server (Infinity, the OpenSmash servers or none) and the account on it. message: said
+    once in place of the state (the Online tile's, with nobody signed in). True when the session is online after it."""
+    if not ACCOUNT:
+        raise ValueError("Choose a local PS5 user to play online.")
+    index = 1
+    while True:
+        chosen = network()
+        account, name = signed_in(chosen)
+        rows = ["Server    " + dict(NETWORKS)[chosen]]
+        if chosen == "infinity":
+            rows.append("Infinity account    " + name if account else "Sign in to Infinity with your phone")
+        elif chosen == "opensmash":
+            rows.append("OpenSmash account" if account else "Sign in to OpenSmash (opens the PS5's browser)")
+        rows.append("Back to the game")
+        press, index = menu("Online play", rows, message or overlay_state(chosen, account), min(index, len(rows) - 1))
+        message = ""
+        if press != X or index == len(rows) - 1:
+            return session_online()
+        if index == 0:
+            choose_network()
+        else:
+            was = session_online()
+            account_row(chosen)
+            if session_online() and not was:
+                return True   # (signed in and online: back to the game, whose Online tile goes on)
+
+
+def infinity_home():
     """home() for Infinity: the server from Infinity's list, and its ticket when the player is signed in already."""
     global _local_reason
     import infinity_online
     try:
-        io.open(ACCOUNT, infinity_online.VERSION)  # (the player's accounts.dat is kept there: never log it)
+        io = infinity_open()
         server = infinity_online.find_server(io)
     except (OSError, RuntimeError, ValueError) as error:   # (ValueError: a listing that is not text, or no port)
         native.log("Infinity unavailable (%s)" % type(error).__name__)
@@ -230,7 +374,7 @@ def infinity_home(io):
         _local_reason = "SmashMP is not on Infinity's list right now. Check the network, then close SSU and open it again."
         native.log("Infinity: no SmashMP server listed. Local play.")
         return "local"
-    _infinity.update(io=io, server=server)
+    _infinity["server"] = server
     os.environ["SSBU_ONLINE_TICKET_FILE"] = os.path.join(ACCOUNT, infinity_online.TICKET_FILE)
     os.environ["SSBU_OFFICIAL_LOBBY"] = server.lobby
     os.environ["SSBU_NET_LOG"] = "1"
@@ -354,7 +498,7 @@ def infinity_sign_out(io):
     """The page's sign-out: with the renewal's lock, so no ticket of this account is written after it."""
     with _infinity_lock:
         _infinity_sessions[0] += 1
-        online = os.environ.get("OPENSMASH_SESSION_MODE") == "online"
+        online = session_online() and playing() == "infinity"
         if online:   # (no session ran - a held account, say - : the player may sign in with another one at once)
             os.environ["OPENSMASH_SESSION_MODE"] = "ending"
         io.sign_out()
@@ -362,18 +506,6 @@ def infinity_sign_out(io):
     native.log("Infinity account signed out")
     notice("Signed out", "Close the game from PS5 Home to end this online session." if online else
            "You are signed out of Infinity on this PS5.")
-
-
-def infinity_online_page():
-    if not infinity_page(sign_in=True):
-        return False
-    status("Online", "Connecting to SmashMP")
-    return infinity_activate()
-
-
-def infinity_account_page():
-    infinity_page()
-    return True
 
 
 def lobby_status():
@@ -1831,6 +1963,8 @@ def in_game(page, index=0):
             return account()
         elif page == "network":
             return choose_network()
+        elif page == "overlay":
+            return overlay()
         elif page == "tools":
             _library_tools()
         else:
@@ -1932,7 +2066,7 @@ def home(user=-1):
     if ACCOUNT:
         forget_infinity_ticket()  # (one from the last launch may be out of date, or of another network: a new one is fetched)
     if chosen == "offline":
-        _local_reason = "Online play is off. Choose a network in Settings > Online > Online network, then reopen SSU."
+        _local_reason = "Online play is off. Press the touchpad and choose a server, then reopen SSU."
         native.log("Online network: offline")
         return "local"
     if not ACCOUNT or not service_mods.prepare_online(book, native):
@@ -1940,7 +2074,7 @@ def home(user=-1):
     if chosen == "infinity":
         # Infinity's SmashMP in place of the regional lobbies (SSBU_OFFICIAL_LOBBY). No SSBU_NET_RELAY either: the
         # player's room code, LAN and own server in online_server.txt still work.
-        return infinity_home(infinity_io())
+        return infinity_home()
     # app.c passes --online. Let the shared client read the saved lobby and
     # room code. A forced relay here would override every in-game selection.
     os.environ["SSBU_ONLINE_TICKET_FILE"] = os.path.join(ACCOUNT, "lobby_ticket.txt")

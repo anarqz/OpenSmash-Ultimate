@@ -3459,7 +3459,7 @@ int net_sign_in_first(char *why, size_t n) {
 void net_status(char *out, size_t n) {
 #ifdef __PROSPERO__
     if (!ps5_authenticated()) {
-        snprintf(out, n, "%s", getenv("SSBU_ONLINE_TICKET_FILE") ? "Offline - select Online to sign in" : "Local play");
+        snprintf(out, n, "%s", getenv("SSBU_ONLINE_TICKET_FILE") ? "Offline - press the touchpad to sign in" : "Local play");
         return;
     }
 #endif

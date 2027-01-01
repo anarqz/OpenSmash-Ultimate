@@ -1801,14 +1801,17 @@ static void build(void)
             int infinity = network && !strcmp(network, "infinity"), offline = network && !strcmp(network, "offline");
             r = add(R_PS5_NETWORK, K_ACTION, W_RESTART, "Online network",
                     "Where SSU plays online: the OpenSmash servers with an OpenSmash account, Infinity with an Infinity account "
-                    "(you sign in with your phone), or Offline. Close and reopen SSU from PS5 Home to switch.");
+                    "(you sign in with your phone), or Offline. Close and reopen SSU from PS5 Home to switch. "
+                    "The touchpad opens the same choice at any time.");
             snprintf(r->value, sizeof r->value, "%s", infinity ? "Infinity" : offline ? "Offline" : "OpenSmash");
             if (infinity)
                 add(R_PS5_ACCOUNT, K_ACTION, W_NOW, ps5_authenticated() ? "Infinity account" : "Sign in to Infinity",
-                    "Scan the QR code with your phone and sign in to Infinity there. An active account also works from the game's Online tile.");
+                    "Scan the QR code with your phone and sign in to Infinity there. The touchpad opens the same page at any time; "
+                    "the game's Online tile then plays with this account.");
             else if (!offline)
                 add(R_PS5_ACCOUNT, K_ACTION, W_NOW, ps5_authenticated() ? "OpenSmash account" : "Sign in to OpenSmash",
-                    "Use the official OpenSmash account page. An active account also works from the game's Online tile.");
+                    "Use the official OpenSmash account page, in the PS5's browser. The touchpad opens the same page at any time; "
+                    "the game's Online tile then plays with this account.");
         }
 #endif
         const char *launcher = net_private_play() ? "Host / Join (this start)" : getenv("SSBU_NET_RELAY") && *getenv("SSBU_NET_RELAY") ? "SSBU_NET_RELAY set" : getenv("SSBU_NET_HOST") && *getenv("SSBU_NET_HOST") ? "hosting (launcher)"
@@ -2019,7 +2022,7 @@ static void build(void)
         add(R_RESTART, K_ACTION, W_NONE, "Restart the game", "Starts the game again (for the settings with an amber square). A match in progress is lost.");
         add(R_QUIT, K_ACTION, W_NONE, "Quit the game", "Closes the game. A match in progress is lost.");
 #ifdef __PROSPERO__
-        const char *const KEYS[][2] = {{"R1 + Touchpad", "Settings"}, {"L1 + Touchpad", "Debug"},
+        const char *const KEYS[][2] = {{"Touchpad", "Online play: server and sign-in"}, {"R1 + Touchpad", "Settings"}, {"L1 + Touchpad", "Debug"},
             {"L1 / R1", "Change tabs"}, {ps5_confirm_name(), "Select"}, {ps5_back_name(), "Back"}};
 #else
 #ifdef __APPLE__
@@ -3108,6 +3111,8 @@ static u64 pad_nav(int *combo, u32 *guide)
             *guide |= 2; /* L1 and touchpad on the same controller */
         if ((b & (1ull << 7 | 1ull << 11)) == (1ull << 7 | 1ull << 11))
             *guide |= 4; /* R1 and touchpad: Settings, without holding Options */
+        if ((b & (1ull << 6 | 1ull << 7 | 1ull << 11)) == 1ull << 11)
+            *guide |= 8; /* the touchpad alone: the online overlay (server and sign-in), as MKWRecompMP's PS5 port */
 #endif
     }
     if (open_ && (page == P_INPUTS || cal_open))
@@ -3939,17 +3944,19 @@ static int news_frame(u64 nb, int *toggle)
 }
 
 #ifdef __PROSPERO__
-/* Only a recent in-game confirmation may open the system browser. Neither a
- * controller press in Settings nor background connectivity polling counts. */
+/* Only a recent in-game confirmation (the Online tile) asks the service to go online: with the account signed in on the
+ * overlay it does, with none the overlay opens instead. Neither a controller press in Settings nor background
+ * connectivity polling counts. The service never signs anyone in here, and never opens the system browser. */
 static ULONGLONG game_confirm;
 int gfx_present_again(void);
+int ps5_gameplay_input(void);   /* (hle_fight_test.c) a fight is on */
 void ps5_online_request(void)
 {
     if (ps5_authenticated() || menu_blocks_input() || osk_state) return;
     ULONGLONG at = __atomic_exchange_n(&game_confirm, 0, __ATOMIC_ACQ_REL);
     if (!at || GetTickCount64() - at > 3000 || !ps5_service_open("online", 0)) return;
     /* Like the software keyboard, this runs on the requesting guest thread.
-     * The service itself never calls the GPU and can wait for the browser. */
+     * The service itself never calls the GPU and can wait for the player. */
     while (ps5_service_active()) {
         gfx_present_again();
         Sleep(16);
@@ -4031,6 +4038,9 @@ int menu_frame(int *overlay, int f3)
             sel[page] = top[page] = 0;
         }
     }
+    /* (the touchpad alone, pressed with no chord before it and not in a fight: the online overlay, over the game) */
+    else if ((guide & 8) && !(guide_held & 14) && focused && !open_ && !osk_state && !news_open_ && !ps5_gameplay_input())
+        ps5_service_open("overlay", 0);
 #endif
     guide_held = guide;
     if (combo && combo_armed && (focused || open_))

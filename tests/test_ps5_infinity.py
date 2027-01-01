@@ -295,6 +295,9 @@ class FakeInfinity:
         return 0
 
 
+ACCOUNT_ROW = (0x4000, 1)   # Cross on the overlay's second row: the account, or its sign-in
+
+
 class Network(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -320,6 +323,15 @@ class Network(unittest.TestCase):
         self.enterContext(patch.object(self.s.time, "sleep"))
         self.thread = self.enterContext(patch("_thread.start_new_thread"))
         mods.save({"installed": {}, "enabled": [], "generation": ""})
+
+    def presses(self, *answers):
+        """The player's answers to the dialogs that have rows, in order, then Circle. (A status has no rows.)"""
+        left = list(answers)
+        self.native.choose.side_effect = lambda title, rows, *rest: left.pop(0) if rows and left else (0, 0)
+
+    def dialogs(self):
+        """(title, rows, hint) of the dialogs shown that had rows."""
+        return [call.args[:3] for call in self.native.choose.call_args_list if call.args[1]]
 
     def test_opensmash_by_default_and_unchanged(self):
         self.files["session"] = "saved"
@@ -354,7 +366,13 @@ class Network(unittest.TestCase):
         self.files["online_network.txt"] = "infinity"
         self.assertEqual(self.s.home(4), "ready")
         self.written.assert_not_called()
+        self.presses(ACCOUNT_ROW)
         self.assertTrue(self.s.in_game("online"))
+        title, rows, hint = self.dialogs()[0]   # (the Online tile with nobody signed in: the overlay, which says why)
+        self.assertEqual((title, rows), ("Online play", ["Server    Infinity", "Sign in to Infinity with your phone",
+                                                         "Back to the game"]))
+        self.assertIn("touchpad", hint)
+        self.s.signin.assert_not_called()   # (never the PS5's browser)
         # The SDK's phone page, once, with its own QR squares: the same page is not sent again while it waits.
         self.assertEqual(self.infinity.pages, [("Sign in with your phone", "K7Q2-M9XD", ("Cancel",), 21, 21 * 21)])
         self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "online")
@@ -365,6 +383,7 @@ class Network(unittest.TestCase):
         self.files["online_network.txt"] = "infinity"
         self.assertEqual(self.s.home(4), "ready")
         self.infinity.answers = [(self.s.BACK, 0)]
+        self.presses(ACCOUNT_ROW)
         self.assertFalse(self.s.in_game("online"))
         self.assertEqual(self.infinity.cancelled, 1)
         self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "ready")
@@ -375,6 +394,7 @@ class Network(unittest.TestCase):
         self.assertEqual(self.s.home(4), "ready")
         self.infinity.slow_code = True
         self.infinity.answers = [(self.s.BACK, 0)]
+        self.presses(ACCOUNT_ROW)
         self.assertFalse(self.s.in_game("online"))
         self.assertEqual(self.infinity.cancelled, 1)   # (signed out yet, but a sign-in was started: it is ended)
 
@@ -383,7 +403,7 @@ class Network(unittest.TestCase):
         self.infinity.state = inf.ACCOUNT_HELD
         self.assertEqual(self.s.home(4), "ready")
         self.infinity.answers = [(self.s.X, 0)]
-        self.native.choose.side_effect = [(self.s.X, 1), (self.s.X, 0)]
+        self.presses(ACCOUNT_ROW, (self.s.X, 1), (self.s.X, 0))   # (the page's question: Sign out; then the notice)
         self.assertFalse(self.s.in_game("online"))
         self.assertEqual(self.infinity.state, inf.SIGNED_OUT)
         self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "ready")   # (no session ran: none to end)
@@ -393,6 +413,7 @@ class Network(unittest.TestCase):
         self.files["online_network.txt"] = "infinity"
         self.assertEqual(self.s.home(4), "ready")
         self.infinity.answers = [(self.s.X, 0)]
+        self.presses(ACCOUNT_ROW)
         self.assertFalse(self.s.in_game("online"))
         self.assertEqual(self.infinity.cancelled, 1)   # (by the page itself: nothing left to end after it)
         self.assertEqual(self.infinity.state, inf.SIGNED_OUT)
@@ -401,6 +422,7 @@ class Network(unittest.TestCase):
         self.files["online_network.txt"] = "infinity"
         self.assertEqual(self.s.home(4), "ready")
         self.infinity.answers = [(0x80, 0), (0x20, 0)]   # (left, right)
+        self.presses(ACCOUNT_ROW)
         self.assertTrue(self.s.in_game("online"))
         self.assertEqual(self.infinity.cancelled, 0)
 
@@ -410,6 +432,7 @@ class Network(unittest.TestCase):
         self.infinity.new_player = True
         self.native.mod_view.return_value = (self.s.DONE, 0, " Player_2 ")
         self.infinity.answers = [(self.s.X, 0), (self.s.X, 1)]   # the field, then Continue
+        self.presses(ACCOUNT_ROW)
         self.assertTrue(self.s.in_game("online"))
         self.assertEqual(self.infinity.named, ["Player_2"])
         self.assertEqual(self.native.mod_view.call_args.args[:2], (self.s.KEYBOARD, "Ann1"))
@@ -423,6 +446,7 @@ class Network(unittest.TestCase):
         self.infinity.new_player = True
         self.native.mod_view.return_value = (self.s.DONE, 0, "Al")
         self.infinity.answers = [(self.s.X, 0), (self.s.BACK, 0)]
+        self.presses(ACCOUNT_ROW)
         self.assertFalse(self.s.in_game("online"))
         self.assertEqual(self.infinity.pages[-1][2], ("Gamertag: Al", "Cancel"))
         self.assertEqual(self.infinity.named, [])
@@ -508,7 +532,7 @@ class Network(unittest.TestCase):
         # The page's Sign out, its question (the dialog's second row: Sign out), then the notice.
         self.infinity.answers = [(self.s.X, 0)]
         self.native.choose.side_effect = [(self.s.X, 1), (self.s.X, 0)]
-        self.assertTrue(self.s.in_game("account"))
+        self.assertFalse(self.s.in_game("account"))   # (no longer online)
         self.assertEqual(self.infinity.pages[0][:3], ("Ann", "", ("Sign out",)))
         self.assertEqual(self.native.choose.call_args_list[0].args[:2], ("Sign out of Ann?", ["Back", "Sign out"]))
         self.assertEqual(self.infinity.state, inf.SIGNED_OUT)
@@ -525,6 +549,98 @@ class Network(unittest.TestCase):
         self.assertEqual(self.infinity.state, inf.SIGNED_IN)
         self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "online")
         self.assertEqual(self.infinity.cancelled, 0)
+
+    # ---- The overlay (the touchpad): the server and the sign-in, for the Online tile to play with ----
+    def test_online_tile_never_opens_the_browser(self):
+        self.assertEqual(self.s.home(4), "ready")
+        self.assertFalse(self.s.in_game("online"))
+        title, rows, hint = self.dialogs()[0]
+        self.assertEqual((title, rows), ("Online play", ["Server    OpenSmash servers",
+                                                         "Sign in to OpenSmash (opens the PS5's browser)", "Back to the game"]))
+        self.assertEqual(hint, self.s.SET_UP_FIRST)
+        self.s.signin.assert_not_called()
+        self.s.get_ticket.assert_not_called()
+
+    def test_opensmash_sign_in_is_the_overlays_and_the_tile_then_plays(self):
+        self.assertEqual(self.s.home(4), "ready")
+        self.s.signin.return_value = "new"
+        self.presses(ACCOUNT_ROW)
+        self.assertTrue(self.s.in_game("overlay"))   # (online: the C side's ps5_authenticated)
+        self.s.signin.assert_called_once()
+        self.s.get_ticket.assert_called_once_with("new")
+        self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "online")
+        self.assertTrue(self.s.in_game("online"))
+        self.s.signin.assert_called_once()
+
+    def test_saved_opensmash_session_goes_online_from_the_tile(self):
+        self.assertEqual(self.s.home(4), "ready")
+        self.files["session"] = "saved"   # (signed in on the overlay of a launch that could not go online, say)
+        self.assertTrue(self.s.in_game("online"))
+        self.s.get_ticket.assert_called_once_with("saved")
+        self.assertEqual(self.dialogs(), [])
+        self.s.signin.assert_not_called()
+
+    def test_overlay_says_where_the_player_stands(self):
+        self.files["session"] = "saved"
+        self.assertEqual(self.s.home(4), "online")
+        self.assertTrue(self.s.in_game("overlay"))
+        self.assertEqual(self.dialogs(), [("Online play", ["Server    OpenSmash servers", "OpenSmash account",
+                                                           "Back to the game"], "You are online on OpenSmash servers.")])
+
+    def test_another_server_is_chosen_and_signed_in_to_for_the_next_launch(self):
+        self.files["session"] = "saved"
+        self.assertEqual(self.s.home(4), "online")
+        # Server, Infinity, its notice; then the account row: the phone page; its notice.
+        self.presses((self.s.X, 0), (self.s.X, 1), (self.s.X, 0), ACCOUNT_ROW, (self.s.X, 0))
+        self.assertTrue(self.s.in_game("overlay"))   # (still online on OpenSmash)
+        self.assertEqual(self.files["online_network.txt"], "infinity\n")
+        dialogs = self.dialogs()
+        self.assertEqual(dialogs[3][1:], (["Server    Infinity", "Sign in to Infinity with your phone", "Back to the game"],
+                                          "Infinity from the next launch: close SSU from PS5 Home and open it again."))
+        self.assertEqual(self.infinity.pages, [("Sign in with your phone", "K7Q2-M9XD", ("Cancel",), 21, 21 * 21)])
+        self.assertEqual(dialogs[4][0], "Signed in")
+        self.assertEqual(dialogs[5][1][1], "Infinity account    Ann")
+        # This launch stays what it was: no Infinity ticket, no lobby of Infinity's.
+        self.written.assert_not_called()
+        self.assertNotIn("SSBU_OFFICIAL_LOBBY", os.environ)
+        self.assertEqual(os.environ["SSU_ONLINE_NETWORK"], "opensmash")
+        self.native.choose.side_effect = None
+        self.assertEqual(self.s.home(4), "online")   # (the next launch: on Infinity at once)
+        self.assertEqual(os.environ["SSU_ONLINE_NETWORK"], "infinity")
+        self.written.assert_called_once_with(self.s.ACCOUNT, TICKET)
+        self.assertEqual(self.infinity.calls, [("open", inf.VERSION)])
+
+    def test_signing_out_of_the_other_network_keeps_this_session(self):
+        self.files["session"] = "saved"
+        self.files["online_network.txt"] = "infinity"
+        self.infinity.state = inf.SIGNED_IN
+        self.assertEqual(self.s.home(4), "online")
+        self.files["online_network.txt"] = "opensmash"   # (chosen for the next launch)
+        removed = self.enterContext(patch.object(self.s.os, "remove"))
+        # The account row, Sign out, Forget account, the notice.
+        self.presses(ACCOUNT_ROW, (self.s.X, 1), (self.s.X, 1), (self.s.X, 0))
+        self.assertTrue(self.s.in_game("overlay"))
+        self.assertEqual([Path(call.args[0]).name for call in removed.call_args_list], ["session", "lobby_ticket.txt"])
+        self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "online")
+        self.assertIn("signed out of OpenSmash", self.dialogs()[-2][2])
+
+    def test_offline_has_no_account_row(self):
+        self.files["online_network.txt"] = "offline"
+        self.assertEqual(self.s.home(4), "local")
+        self.assertFalse(self.s.in_game("overlay"))
+        self.assertEqual(self.dialogs(), [("Online play", ["Server    Offline", "Back to the game"],
+                                           "Online play is off. Choose a server to play online.")])
+
+    def test_touchpad_opens_the_overlay_and_the_tile_signs_nobody_in(self):
+        menu = (ROOT / "runtime/gpu_menu.c").read_text(encoding="utf-8")
+        self.assertIn('ps5_service_open("overlay", 0)', menu)
+        self.assertIn("!ps5_gameplay_input()", menu)   # (not in a fight)
+        services = (ROOT / "runtime/ps5/services.c").read_text(encoding="utf-8")
+        self.assertIn('!strcmp(page, "overlay")', services)
+        source = (PS5 / "launcher/services.py").read_text(encoding="utf-8")
+        tile = source[source.index("def online():"):source.index("def account():")]
+        self.assertNotIn("signin(", tile)
+        self.assertNotIn("infinity_page(", tile)
 
     def test_renewal_keeps_the_ticket_fresh_until_the_session_ends(self):
         self.files["online_network.txt"] = "infinity"
