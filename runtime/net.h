@@ -55,6 +55,7 @@ static inline u32 net_broadcast_ip(void) { return net_backend ? 0xffffffffu : NE
 static inline u32 net_gateway_ip(void) { return net_backend ? (net_local_ip() & NET_MASK) | 1u : NET_GATEWAY; }
 static inline int net_address_allowed(u32 ip) { return (ip & NET_MASK) == (net_backend ? net_local_ip() & NET_MASK : NET_SUBNET); }
 const char *net_player_name(void);
+int net_ticket_named(void);          /* 1: the name is the signed-in account's, from the lobby ticket */
 /* The lobby or relay this game joins (host[:port]): SSBU_NET_RELAY's, else online_server.txt's
  * with --online; NULL when it hosts a private room or plays offline. */
 const char *net_relay_address(void);

@@ -394,7 +394,7 @@ class Network(unittest.TestCase):
         title, rows, hint = self.dialogs()[0]   # (the Online tile with nobody signed in: the overlay, which says why)
         self.assertEqual((title, rows), ("Online play", ["Server    Infinity", "Sign in to Infinity with your phone",
                                                          "Back to the game"]))
-        self.assertIn("touchpad", hint)
+        self.assertIn("R1 + touchpad, Online tab", hint)
         self.s.signin.assert_not_called()   # (never the PS5's browser)
         # The SDK's phone page, once, with its own QR squares: the same page is not sent again while it waits.
         self.assertEqual(self.infinity.pages, [("Sign in with your phone", "K7Q2-M9XD", ("Cancel",), 21, 21 * 21)])
@@ -574,7 +574,7 @@ class Network(unittest.TestCase):
         self.assertEqual(os.environ["OPENSMASH_SESSION_MODE"], "online")
         self.assertEqual(self.infinity.cancelled, 0)
 
-    # ---- The overlay (the touchpad): the server and the sign-in, for the Online tile to play with ----
+    # ---- The Online play page: the server and the sign-in, for the Online tile to play with ----
     def test_online_tile_never_opens_the_browser(self):
         self.files["online_network.txt"] = "opensmash"
         self.assertEqual(self.s.home(4), "ready")
@@ -660,19 +660,29 @@ class Network(unittest.TestCase):
         self.assertEqual(self.dialogs(), [("Online play", ["Server    Offline", "Back to the game"],
                                            "Online play is off. Choose a server to play online.")])
 
-    def test_touchpad_opens_the_overlay_and_the_tile_signs_nobody_in(self):
+    def test_no_touchpad_alone_shortcut_and_the_tile_signs_nobody_in(self):
         menu = (ROOT / "runtime/gpu_menu.c").read_text(encoding="utf-8")
-        self.assertIn('ps5_service_open("overlay", 0)', menu)
-        gate = menu[menu.index("(guide & 8) && !(guide_held & 14)"):menu.index('ps5_service_open("overlay", 0)')]
-        self.assertIn("!game_fight_on()", gate)   # (not in a fight: its ready-go flag)
-        # (not the FighterManager's presence: the game keeps it in the menus, so the touchpad did nothing on a PS5)
-        self.assertNotIn("ps5_gameplay_input", gate)
+        self.assertNotIn('ps5_service_open("overlay"', menu)
+        self.assertNotIn("*guide |= 8", menu)
+        self.assertIn("*guide |= 2;", menu)   # (L1 + touchpad: Debug)
+        self.assertIn("*guide |= 4;", menu)   # (R1 + touchpad: Settings)
+        self.assertNotIn("Online      Touchpad", (PS5 / "launcher/boot_view.h").read_text(encoding="utf-8"))
         services = (ROOT / "runtime/ps5/services.c").read_text(encoding="utf-8")
         self.assertIn('!strcmp(page, "overlay")', services)
         source = (PS5 / "launcher/services.py").read_text(encoding="utf-8")
         tile = source[source.index("def online():"):source.index("def account():")]
         self.assertNotIn("signin(", tile)
         self.assertNotIn("infinity_page(", tile)
+
+    def test_a_signed_in_players_name_is_the_accounts_and_not_editable(self):
+        menu = (ROOT / "runtime/gpu_menu.c").read_text(encoding="utf-8")
+        row = menu[menu.index("if (net_ticket_named())"):menu.index("r = add(R_NET_DIRECT")]
+        signed_in, signed_out = row.split("else", 1)
+        self.assertIn('add(R_NET_NAME, K_INFO, W_NONE, "Your name"', signed_in)
+        self.assertIn("net_player_name()", signed_in)
+        self.assertIn('add(R_NET_NAME, K_TEXT, W_RESTART, "Your name"', signed_out)
+        relay = (ROOT / "runtime/net_relay.c").read_text(encoding="utf-8")
+        self.assertIn("int net_ticket_named(void)", relay)
 
     def test_renewal_keeps_the_ticket_fresh_until_the_session_ends(self):
         self.files["online_network.txt"] = "infinity"

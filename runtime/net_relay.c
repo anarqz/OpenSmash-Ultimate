@@ -314,6 +314,13 @@ static int official_relay(void) {
 static char ticket[320];
 static u64 ticket_read_at;
 static u64 now_ms(void);
+/* The length of the name in the ticket read last, its start in *start; 0: no ticket, or none with a valid name. */
+static size_t ticket_name(const char **start) {
+    const char *a = strchr(ticket, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+    if (!a || !b || b - a - 1 <= 0 || b - a - 1 > NAME_LEN) return 0;
+    *start = a + 1;
+    return (size_t)(b - a - 1);
+}
 static void ticket_refresh(void) {
 #ifdef __PROSPERO__
     if (!ps5_authenticated()) return; /* never consume a previous launch's ticket */
@@ -330,10 +337,11 @@ static void ticket_refresh(void) {
             while (n && (ticket[n - 1] == '\n' || ticket[n - 1] == '\r' || ticket[n - 1] == ' ')) ticket[--n] = 0;
         }
     }
-    const char *a = strchr(ticket, '|'), *b = a ? strchr(a + 1, '|') : NULL;
-    if (a && b && b - a - 1 > 0 && b - a - 1 <= NAME_LEN) {
+    const char *start;
+    size_t n = ticket_name(&start);
+    if (n) {
         memset(name, 0, sizeof name);
-        memcpy(name, a + 1, (size_t)(b - a - 1));
+        memcpy(name, start, n);
     }
 }
 /* (#510) the lobby and no ticket: net_status says so, and what to do */
@@ -595,6 +603,7 @@ int net_configured(void) {
 }
 int net_log(void) { configure(); return logging; }
 const char *net_player_name(void) { configure_backend(); return net_backend ? net_backend->name() : name; }
+int net_ticket_named(void) { const char *start; configure_backend(); return ticket_name(&start) != 0; }
 const char *net_relay_address(void) { configure(); return !hosting && !lan_mode && relay_text[0] ? relay_text : NULL; }
 const char *net_lobby_code(void) { configure(); return room; }
 
@@ -3459,7 +3468,7 @@ int net_sign_in_first(char *why, size_t n) {
 void net_status(char *out, size_t n) {
 #ifdef __PROSPERO__
     if (!ps5_authenticated()) {
-        snprintf(out, n, "%s", getenv("SSBU_ONLINE_TICKET_FILE") ? "Offline - press the touchpad to sign in" : "Local play");
+        snprintf(out, n, "%s", getenv("SSBU_ONLINE_TICKET_FILE") ? "Offline - R1 + touchpad, Online tab, to sign in" : "Local play");
         return;
     }
 #endif

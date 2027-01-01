@@ -55,22 +55,22 @@ python tools/ps5/build_launcher.py --kit "$KIT" \
 
 `--sdk` is the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk), which the Infinity SDK builds against (it needs `rustup component add rust-src`). This pairing with BRPS64's kit has not been linked or run on a console yet. The SDK's build prints where `libinfinity.a` is. Without `--infinity-lib` the build is the same as before: SSU offers the OpenSmash servers only, and they are its default. With it, `licenses/` also gets `Infinity-SDK.txt`, `Infinity-SDK-parts.txt` and `qrcodegen.txt`.
 
-### The online overlay (touchpad)
+### Setting up online play
 
-Click the **touchpad** alone, outside a fight, to open **Online play** over the game, as MKWRecompMP's PS5 port does. It has everything that online play needs set up, and it is the only place a sign-in starts:
+**R1 + touchpad** opens Settings; its **Online** tab has **Online network** and the account row. The game's **Online** tile, with nobody signed in, opens the **Online play** page over the game, which has the same two choices. A sign-in never starts anywhere else.
 
-- **Server** picks Infinity (the default), OpenSmash servers or Offline for the current PS5 user. The choice is saved in that user's account folder (`online_network.txt`). It takes effect at the next launch, because the game reads its lobby once at start. The overlay says so until then.
+- **Server** picks Infinity (the default), OpenSmash servers or Offline for the current PS5 user. The choice is saved in that user's account folder (`online_network.txt`). It takes effect at the next launch, because the game reads its lobby once at start. The page says so until then.
 - The account row signs in to the chosen server, also one chosen for the next launch, so that launch is online at once.
   - **Infinity:** a QR code to scan with a phone (below).
   - **OpenSmash:** its account page, in the PS5's browser. The row says so before it opens. OpenSmash's account service has no sign-in for a second device yet: its page hands the session to `http://127.0.0.1:<port>/callback` on the device that opened it, which a phone cannot reach on the PS5.
-- When signed in, the row is the account: the gamertag and Sign out on Infinity, the regional lobbies and Sign out on OpenSmash.
+- When signed in, the row is the account: the gamertag and Sign out on Infinity, the regional lobbies and Sign out on OpenSmash. **Your name** in Settings is then the account's name.
 
-The game's **Online** tile plays with the server and the account set up there. It never signs anyone in and never opens the browser. With nobody signed in, it opens the overlay, which says to choose a server and sign in, then to select Online again. **Settings → Online** keeps the same two rows (**Online network** and the account).
+The game's **Online** tile plays with the server and the account set up there. It never signs anyone in and never opens the browser. With nobody signed in, it opens the Online play page, which says to choose a server and sign in, then to select Online again.
 
 With Infinity chosen:
 
 - At start the launcher asks Infinity's list for the official SmashMP server. The lobby is that server's host at the `lobbyPort` its listing names. No address is built in. If the server isn't listed within about 5 seconds, that launch is local play, and the Online tile says why.
-- The overlay's **Sign in to Infinity with your phone** (or **Settings → Online → Sign in to Infinity**) opens the Infinity SDK's ready-made account page (`third_party/infinity/parts`), the one MKWRecompMP's PS5 port uses. SSU sets it up for a console (`phone`), so it never opens the console's browser.
+- The Online play page's **Sign in to Infinity with your phone** (or **Settings → Online → Sign in to Infinity**) opens the Infinity SDK's ready-made account page (`third_party/infinity/parts`), the one MKWRecompMP's PS5 port uses. SSU sets it up for a console (`phone`), so it never opens the console's browser.
   - The page shows a large QR code, two steps and a short code. The player scans the code, checks that their phone shows the same short code and says yes. The page then closes by itself.
   - A new player on a network that asks for a gamertag gets a Gamertag row, which opens the keyboard, and Continue.
   - When signed in, the row becomes **Infinity account**. It shows the gamertag and Sign out, and asks before signing out.
@@ -144,7 +144,7 @@ The browser refreshes file details when a mod is opened. It excludes archived fi
 
 On the first offline launch with an older active stage or roster pack, SSU checks whether to rebuild the layout. A new stage texture without a suitable reference gets texture flags. The loader also corrects affected entries in older selections in memory, leaving the original mod files intact. The packer gives shared stage imports their own reserved records when possible and keeps extended folders contiguous. Before publishing the selection, SSU reads back direct stage replacements and additions. Regional overrides and merge patches have separate processing. A failed check leaves the previous selection in place.
 
-Hold **R1** and click the **touchpad** (the touchpad alone is the online overlay), then use **L1 / R1** to select **Game → FPS counter**. The counter shows successful Vulkan presentations over the last second. Taller bars show longer gaps. The game frame count in `player.log` can stay still while the mod browser is drawing.
+Hold **R1** and click the **touchpad**, then use **L1 / R1** to select **Game → FPS counter**. The counter shows successful Vulkan presentations over the last second. Taller bars show longer gaps. The game frame count in `player.log` can stay still while the mod browser is drawing.
 
 `Stage FPS low` covers startup. Each `Fight FPS low` gives the lowest rolling one-second rate observed since the last report during combat. Both use completed frame presentations even with the counter hidden. The first interval across a phase change is excluded. A phase needs one full second of samples to report a low.
 

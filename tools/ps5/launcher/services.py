@@ -126,12 +126,12 @@ def session_online():
 
 
 SET_UP_FIRST = ("Set up online play first: choose your server and sign in here, then select Online again. "
-                "The touchpad opens this page at any time.")
+                "R1 + touchpad, Online tab, has the same choices at any time.")
 
 
 def online():
-    """The game's Online tile. It plays with the server and the sign-in of the overlay (the touchpad) and never signs
-    anyone in itself: with nobody signed in, the overlay opens and says what to do."""
+    """The game's Online tile. It plays with the server and the sign-in of the "Online play" page (or of Settings >
+    Online: R1 + touchpad) and never signs anyone in itself: with nobody signed in, the page opens and says what to do."""
     if session_online():
         return True
     if not ACCOUNT:
@@ -195,7 +195,7 @@ def opensmash_account_page():
 
 
 # ---- Online network: the OpenSmash servers, Infinity or none -------------------------------------------------------
-# Each PS5 user picks one in the overlay (the touchpad) or in Settings > Online (the "network" page); it takes effect at
+# Each PS5 user picks one in the "Online play" page or in Settings > Online (the "network" page); it takes effect at
 # the next launch, since the game reads its lobby once. home() names the one in use in SSU_ONLINE_NETWORK for the settings menu.
 NETWORKS = (("infinity", "Infinity"), ("opensmash", "OpenSmash servers"), ("offline", "Offline"))
 NETWORK_FILE = "online_network.txt"
@@ -254,7 +254,7 @@ def choose_network():
     return True
 
 
-# ---- The overlay: the touchpad's page, as MKWRecompMP's PS5 port has one ---------------------------------------------
+# ---- The overlay: the "Online play" page, which the game's Online tile opens with nobody signed in -------------------
 # The server to play on and the sign-in for it, in one place. A sign-in never starts anywhere else: the game's Online
 # tile plays with what was set up here (online), or opens this page.
 def infinity_open():
@@ -338,7 +338,7 @@ def overlay_state(chosen, account):
 
 
 def overlay(message=""):
-    """The touchpad's page: the server (Infinity, the OpenSmash servers or none) and the account on it. message: said
+    """The "Online play" page: the server (Infinity, the OpenSmash servers or none) and the account on it. message: said
     once in place of the state (the Online tile's, with nobody signed in). True when the session is online after it."""
     if not ACCOUNT:
         raise ValueError("Choose a local PS5 user to play online.")
@@ -2071,7 +2071,7 @@ def home(user=-1):
     if ACCOUNT:
         forget_infinity_ticket()  # (one from the last launch may be out of date, or of another network: a new one is fetched)
     if chosen == "offline":
-        _local_reason = "Online play is off. Press the touchpad and choose a server, then reopen SSU."
+        _local_reason = "Online play is off. R1 + touchpad, Online tab: choose a server, then reopen SSU."
         native.log("Online network: offline")
         return "local"
     if not ACCOUNT or not service_mods.prepare_online(book, native):

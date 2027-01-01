@@ -1803,17 +1803,14 @@ static void build(void)
             int infinity = !offline && !(network && !strcmp(network, "opensmash"));
             r = add(R_PS5_NETWORK, K_ACTION, W_RESTART, "Online network",
                     "Where SSU plays online: the OpenSmash servers with an OpenSmash account, Infinity with an Infinity account "
-                    "(you sign in with your phone), or Offline. Close and reopen SSU from PS5 Home to switch. "
-                    "The touchpad opens the same choice at any time.");
+                    "(you sign in with your phone), or Offline. Close and reopen SSU from PS5 Home to switch.");
             snprintf(r->value, sizeof r->value, "%s", infinity ? "Infinity" : offline ? "Offline" : "OpenSmash");
             if (infinity)
                 add(R_PS5_ACCOUNT, K_ACTION, W_NOW, ps5_authenticated() ? "Infinity account" : "Sign in to Infinity",
-                    "Scan the QR code with your phone and sign in to Infinity there. The touchpad opens the same page at any time; "
-                    "the game's Online tile then plays with this account.");
+                    "Scan the QR code with your phone and sign in to Infinity there. The game's Online tile then plays with this account.");
             else if (!offline)
                 add(R_PS5_ACCOUNT, K_ACTION, W_NOW, ps5_authenticated() ? "OpenSmash account" : "Sign in to OpenSmash",
-                    "Use the official OpenSmash account page, in the PS5's browser. The touchpad opens the same page at any time; "
-                    "the game's Online tile then plays with this account.");
+                    "Use the official OpenSmash account page, in the PS5's browser. The game's Online tile then plays with this account.");
         }
 #endif
         const char *launcher = net_private_play() ? "Host / Join (this start)" : getenv("SSBU_NET_RELAY") && *getenv("SSBU_NET_RELAY") ? "SSBU_NET_RELAY set" : getenv("SSBU_NET_HOST") && *getenv("SSBU_NET_HOST") ? "hosting (launcher)"
@@ -1889,8 +1886,17 @@ static void build(void)
             else
                 snprintf(r->value, sizeof r->value, "%s", ui_text("Auto"));
         }
-        r = add(R_NET_NAME, K_TEXT, W_RESTART, "Your name", "What other players see (up to 32 letters).");
-        snprintf(r->value, sizeof r->value, "%s", net.name[0] ? net.name : "(picked at the first online start)");
+        if (net_ticket_named())
+        { /* (signed in: the lobby ticket's name is the one played under, not online_name.txt's) */
+            r = add(R_NET_NAME, K_INFO, W_NONE, "Your name",
+                    "Your account's name (your Infinity gamertag, or your OpenSmash name): what other players see. Change it on your account.");
+            snprintf(r->value, sizeof r->value, "%s", net_player_name());
+        }
+        else
+        {
+            r = add(R_NET_NAME, K_TEXT, W_RESTART, "Your name", "What other players see (up to 32 letters).");
+            snprintf(r->value, sizeof r->value, "%s", net.name[0] ? net.name : "(picked at the first online start)");
+        }
         r = add(R_NET_DIRECT, K_CHOICE, W_RESTART, "Direct connections",
                 "Private rooms and LAN only. On: players connect to each other directly (less lag), and a room on this network is announced. Off: everything goes through the host's game. The official servers have a setting of their own: Always use the relay.");
         snprintf(r->value, sizeof r->value, "%s", on_off(net.direct));
@@ -2024,7 +2030,7 @@ static void build(void)
         add(R_RESTART, K_ACTION, W_NONE, "Restart the game", "Starts the game again (for the settings with an amber square). A match in progress is lost.");
         add(R_QUIT, K_ACTION, W_NONE, "Quit the game", "Closes the game. A match in progress is lost.");
 #ifdef __PROSPERO__
-        const char *const KEYS[][2] = {{"Touchpad", "Online play: server and sign-in"}, {"R1 + Touchpad", "Settings"}, {"L1 + Touchpad", "Debug"},
+        const char *const KEYS[][2] = {{"R1 + Touchpad", "Settings"}, {"L1 + Touchpad", "Debug"},
             {"L1 / R1", "Change tabs"}, {ps5_confirm_name(), "Select"}, {ps5_back_name(), "Back"}};
 #else
 #ifdef __APPLE__
@@ -3113,8 +3119,6 @@ static u64 pad_nav(int *combo, u32 *guide)
             *guide |= 2; /* L1 and touchpad on the same controller */
         if ((b & (1ull << 7 | 1ull << 11)) == (1ull << 7 | 1ull << 11))
             *guide |= 4; /* R1 and touchpad: Settings, without holding Options */
-        if ((b & (1ull << 6 | 1ull << 7 | 1ull << 11)) == 1ull << 11)
-            *guide |= 8; /* the touchpad alone: the online overlay (server and sign-in), as MKWRecompMP's PS5 port */
 #endif
     }
     if (open_ && (page == P_INPUTS || cal_open))
@@ -4039,10 +4043,6 @@ int menu_frame(int *overlay, int f3)
             sel[page] = top[page] = 0;
         }
     }
-    /* (the touchpad alone, pressed with no chord before it and not in a fight: the online overlay, over the game. A fight is
-     * its ready-go flag: the FighterManager behind ps5_gameplay_input stays once the game has made it, menus included) */
-    else if ((guide & 8) && !(guide_held & 14) && focused && !open_ && !osk_state && !news_open_ && !game_fight_on())
-        ps5_service_open("overlay", 0);
 #endif
     guide_held = guide;
     if (combo && combo_armed && (focused || open_))

@@ -719,7 +719,7 @@ class App:
         c = self.card()
         for i, t in enumerate((f"Open {name} on the PS5. The first start builds the game from your files: that takes a long time. "
                                "Later starts are quick.",
-                               "To play online on SmashMP's server (Infinity, the default), click the touchpad in the game and "
+                               "To play online on SmashMP's server (Infinity, the default), press R1 + touchpad, Online tab, and "
                                "sign in: scan the QR code with your phone and say yes on it.",
                                "Then select Online."), 1):
             r = tk.Frame(c, bg=CARD)

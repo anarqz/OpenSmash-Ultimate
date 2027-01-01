@@ -116,7 +116,6 @@ static void paint_boot(enum boot_stage stage, const char *detail) {
     }
     wrap_at(560, detail, 0xd4e2fa, 4);
     if (stage == BOOT_PLAY) {
-        text_at(Left, 783, "Online      Touchpad", 0xabbcd6);
         text_at(Left, 829, "Settings    R1 + Touchpad", 0xabbcd6);
         text_at(Left, 875, "Debug       L1 + Touchpad", 0xabbcd6);
     }
