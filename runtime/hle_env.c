@@ -16,6 +16,10 @@
 #include "fight_test.h"   /* (FIXED_TIME) */
 #include "language.h"
 #include "settings.h"
+#ifdef __PROSPERO__
+#include "ps5/services.h"
+#include "ps5/romfs.h"
+#endif
 
 #define CREATE_SYSTEM_EVENT "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb"
 #define SIGNAL_SYSTEM_EVENT "_ZN2nn2os17SignalSystemEventEPNS0_15SystemEventTypeE"
@@ -37,6 +41,20 @@ HLE(_ZN2nn2oe25TryPopNotificationMessageEPj) { c->x[0] = 0; }       /* no messag
 static u64 desired_code;
 static const char *desired_name;      /* desired_code, as the text it is */
 static const char *chosen_language;   /* the pick when SSBU_LANGUAGE or display.ini named a language the game has */
+#ifdef __PROSPERO__
+static const char *ps5_system_language(void) {
+    extern int sceSystemServiceParamGetInt(int32_t, int32_t *);
+    static const char *const supported[] = {
+        [0]="ja", [1]="en-US", [2]="fr", [3]="es", [4]="de", [5]="it", [6]="nl",
+        [8]="ru", [9]="ko", [10]="zh-Hant", [11]="zh-Hans", [18]="en-GB",
+        [20]="es-419", [22]="fr-CA",
+    };
+    int32_t id;
+    if (sceSystemServiceParamGetInt(1, &id) < 0 || (unsigned)id >= sizeof supported / sizeof *supported)
+        return NULL;
+    return supported[id];
+}
+#endif
 static BOOL CALLBACK find_language(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
     char name[96] = "", from[32] = "SSBU_LANGUAGE";
@@ -54,6 +72,9 @@ static BOOL CALLBACK find_language(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         ULONG count = 0, size = sizeof list / sizeof *list;
         if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, list, &size) && count > 0)
             WideCharToMultiByte(CP_UTF8, 0, list, -1, name, sizeof name, NULL, NULL);
+#elif defined(__PROSPERO__)
+        const char *language = ps5_system_language();
+        if (language) snprintf(name, sizeof name, "%s", language);
 #else
         const char *l = getenv("LC_ALL");
         if (!l || !*l) l = getenv("LANG");
@@ -229,7 +250,11 @@ static const u64 *user_id(void) {
     if (!pending) return id;
     id[0] = SAVE_USER[0];
     id[1] = SAVE_USER[1];
-    if (net_configured()) {
+    if (net_configured()
+#ifdef __PROSPERO__   /* (an account can connect later: the same per-install identity for that session, the save's via account_save_id) */
+        || getenv("SSBU_ONLINE_TICKET_FILE")
+#endif
+    ) {
         char path[600];
         const char *root = getenv("SSBU_DATA_ROOT");
         if (root) snprintf(path, sizeof path, "%s/netplay_id.txt", root);
@@ -312,7 +337,12 @@ int account_nsa_hex(char out[17]) {
     return 1;
 }
 HLE(_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE) { st8(c->x[0], net_configured() != 0); c->x[0] = 0; }
-HLE(_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE) { c->x[0] = net_configured() ? 0 : R_UNAVAILABLE; }
+HLE(_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE) {
+#ifdef __PROSPERO__
+    ps5_online_request();
+#endif
+    c->x[0] = net_configured() ? 0 : R_UNAVAILABLE;
+}
 HLE(_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE) {
     if (!net_configured()) { c->x[0] = R_UNAVAILABLE; return; }
     st64(c->x[0], nsa_id());
@@ -361,7 +391,13 @@ HLE(_ZN2nn4pctl32CheckFreeCommunicationPermissionEb) { c->x[0] = 1; }
  * per line of <data dir>/aoc.cfg, which tools/nca.py aoc-cfg writes from the installed DLC.
  * The game only counts and lists them: Smash's DLC data ships in the game's own RomFS, and an
  * add-on content package just unlocks it. No aoc.cfg means no DLC. */
+#ifdef __PROSPERO__
+/* (PS5) Match addon_record's complete index range. A sparse ID is not a count. */
+enum { AOC_END = 0x1000 };
+static i32 aoc_index[AOC_END - 1], aoc_count;
+#else
 static i32 aoc_index[512], aoc_count;
+#endif
 
 static void aoc_load(void) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
@@ -371,12 +407,29 @@ static void aoc_load(void) {
     char path[1024], line[256];
     snprintf(path, sizeof path, "%s/aoc.cfg", rt_data_dir);
     FILE *f = fopen(path, "r");
+#ifdef __PROSPERO__
+    unsigned char seen[AOC_END / 8] = {0};
+    while (f && fgets(line, sizeof line, f)) {
+        char *end;
+        long index = strtol(line, &end, 10);
+        if (index <= 0 || index >= AOC_END || (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n')) continue;
+        unsigned bit = 1u << (index & 7);
+        if (seen[index >> 3] & bit) continue;
+        seen[index >> 3] |= bit;
+        aoc_index[aoc_count++] = (i32)index;
+    }
+#else
     while (f && aoc_count < (i32)(sizeof aoc_index / sizeof *aoc_index) && fgets(line, sizeof line, f)) {
         int index;
         if (line[0] != '#' && sscanf(line, "%d", &index) == 1 && index > 0) aoc_index[aoc_count++] = index;
     }
+#endif
     if (f) fclose(f);
     if (aoc_count) fprintf(stderr, "[aoc] %d add-on contents installed (%s)\n", aoc_count, path);
+#ifdef __PROSPERO__
+    snprintf(line, sizeof line, "DLC index loaded, %d unique entries", (int)aoc_count);
+    ps5_note(line);
+#endif
     InitOnceComplete(&once, 0, NULL);
 }
 

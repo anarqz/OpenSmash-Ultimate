@@ -26,13 +26,18 @@
 
 #include "gpu_vk.h"
 
-#if defined(SSBU_HAVE_VULKAN) && (defined(_WIN32) || defined(__linux__))
+#if defined(SSBU_HAVE_VULKAN) && (defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__))
 #define COBJMACROS
 #ifdef _WIN32
 #include <dxgi.h>
 #define DIR_SEP '\\'
 #define DIR_SEP_S "\\"
 #else
+#ifdef __PROSPERO__   /* (the PS5: POSIX as Linux, its display and heap its own) */
+#define VK_NO_PROTOTYPES
+#include <ps5platform/heap.h>
+#include "ps5/display_surface.h"
+#endif
 #include "linux/include/vk_compat.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -81,7 +86,18 @@
 #endif
 #include <vulkan/vulkan.h>
 
+#ifdef __PROSPERO__
+#include "ps5/frame_profile.h"
+#include "ps5/texture_alpha.h"
+#include "ps5/controller_help.h"
+#include "ps5/shader_writer.h"
+#include "ps5/live_skins.h"
+static void ps5_invalidate_skin_size(size_t size);
+static void ps5_vk_profile_capture(void);
+u64 gfx_stat_clears, gfx_stat_presented, gfx_stat_blits;
+#else
 extern u64 gfx_stat_clears, gfx_stat_presented, gfx_stat_blits;   /* (gpu_d3d11.c's counters, printed by host.c: either back end counts) */
+#endif
 
 /* ---- the Vulkan functions used ------------------------------------------------------------ */
 #ifdef _WIN32
@@ -181,6 +197,9 @@ static VkQueue queue;
 static uint32_t queue_family;
 static VkSurfaceKHR vk_surface;
 static HWND window;
+#ifdef __PROSPERO__
+static VkExtent2D display_extent;   /* (the display plane's: ps5/display_surface.c) */
+#endif
 static CRITICAL_SECTION lock;
 static volatile DWORD last_enter_thread;
 static char card[300];
@@ -747,7 +766,13 @@ static VkCommandBuffer cmd(void) {
     if (f->submitted) {
         u64 t0 = rt_clock_ns();
         check(vkWaitForFences(device, 1, &f->done, VK_TRUE, UINT64_MAX), "waiting for a frame");
+#ifdef __PROSPERO__
+        u64 elapsed = rt_clock_ns() - t0;
+        vk_ns_wait += elapsed;
+        ps5_command_fence_wait(elapsed);
+#else
         vk_ns_wait += rt_clock_ns() - t0;
+#endif
         f->submitted = 0;
         gpu_time_read(f, (rt_clock_ns() - t0) / 1e6);
         ft_read(f);
@@ -1188,6 +1213,9 @@ static void warn_format(const char *what, u32 f) {
 static float render_scale = 1.0f;
 
 typedef struct Surface {
+#ifdef __PROSPERO__
+    u64 composite_id;                /* last picture with a full colour pass on this image */
+#endif
     u64 guest;
     u32 width, height, format, depth;   /* the game's size and format: what it is known by */
     u32 hw, hh;                         /* the host image's size (scaled) */
@@ -1335,8 +1363,19 @@ static void vk_flush_pending_writes(void) {
     note_wrote(lo, hi - lo);
 }
 static void enter(void) {
+#ifdef __PROSPERO__
+    /* Keep the uncontended path free of clock reads. */
+    if (!TryEnterCriticalSection(&lock)) {
+        u64 start = rt_clock_ns();
+        EnterCriticalSection(&lock);
+        ps5_command_lock_wait(rt_clock_ns() - start);
+    }
+    /* The PS5 mutex already recorded this thread when it acquired the lock. */
+    last_enter_thread = lock.OwningThread;
+#else
     EnterCriticalSection(&lock);
     last_enter_thread = GetCurrentThreadId();
+#endif
     vk_flush_pending_writes();
 }
 static void leave(void) { LeaveCriticalSection(&lock); }
@@ -1451,12 +1490,23 @@ static VkPresentModeKHR present_mode;
  * given. Each present's distance from the one before is collected and the status line reports the range and the worst
  * miss from 16.67 ms, so a log says whether the game's delivery is even before the driver or the panel is blamed. */
 static u64 pres_last, pres_n, pres_min, pres_max, pres_sum, pres_worst;
+#ifdef __PROSPERO__
+static void ps5_stage_present(u64 elapsed);
+#endif
 static void present_spacing(void) {
     LARGE_INTEGER t, f;
     QueryPerformanceCounter(&t);
     QueryPerformanceFrequency(&f);
     u64 at = (u64)t.QuadPart;
     if (pres_last) {
+#ifdef __PROSPERO__
+        /* QueryPerformanceCounter is CLOCK_MONOTONIC in nanoseconds on PS5. */
+        if (at > pres_last) {
+            ps5_present_interval(at - pres_last);
+            ps5_stage_present(at - pres_last);
+            overlay_present_interval(at - pres_last);
+        }
+#endif
         u64 t10u = (at - pres_last) * 100000 / (u64)f.QuadPart;   /* (10-microsecond units: 1667 = one 60 Hz frame) */
         if (t10u >= 500 && t10u <= 20000) {                        /* (5 to 200 ms: a running game, not a loading screen) */
             if (!pres_n || t10u < pres_min) pres_min = t10u;
@@ -1550,10 +1600,14 @@ static int make_swapchain(void) {
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, vk_surface, &caps) != VK_SUCCESS) return 0;
     VkExtent2D ext = caps.currentExtent;
     if (ext.width == 0xFFFFFFFFu) {
+#ifdef __PROSPERO__
+        ext = display_extent;
+#else
         RECT r;
         GetClientRect(window, &r);
         ext.width = (uint32_t)(r.right - r.left);
         ext.height = (uint32_t)(r.bottom - r.top);
+#endif
     }
     if (!ext.width || !ext.height) return 0;
     uint32_t count = caps.minImageCount + 1;
@@ -1730,6 +1784,11 @@ static void vk_present_(u64 guest, u32 width, u32 height);
 static void textures_give_back(void);   /* (with the texture cache) */
 static void trial_passed(void), trial_closed(void);
 static volatile u64 shown_last;   /* (rt_clock_ns at the last frame shown) */
+#ifdef __PROSPERO__
+static int ps5_incomplete_stage_frame(int composite, u64 drawn);
+static u64 ps5_picture_id = 1, ps5_previous_draws;
+enum { COMPOSE_NONE, COMPOSE_BACKGROUND, COMPOSE_GAME };
+#endif
 static int compose(VkCommandBuffer c, Surface *src, int show_overlay, const char *detail);
 static const char *vk_detail(int details);
 static VkImage win_image;
@@ -1778,6 +1837,9 @@ void watchdog_frame(void);   /* debug_watchdog.c (the freeze watchdog's "a frame
 static void vk_present_(u64 guest, u32 width, u32 height) {
     (void)width; (void)height;
     enter();
+#ifdef __PROSPERO__
+    if (ps5_adopt_skins(ps5_invalidate_skin_size)) tex_gen++;
+#endif
     { void gpu_lat_shown_note(u64 g); gpu_lat_shown_note(guest); }   /* (SSBU_LAT_TRACE: the picture's logic frame, gpu.c) */
     watchdog_frame();
     hitch_present();
@@ -1796,11 +1858,22 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
     VkCommandBuffer c = outside();
     uint32_t index = 0;
     ps_t[1 + PS_BEFORE] = rt_clock_ns();
+#ifdef __PROSPERO__   /* (a stage frame still short of its draws: the last one held) */
+    Surface *src = find_color(guest);
+    int hold = ps5_incomplete_stage_frame(src && src->composite_id == ps5_picture_id,
+                                          vk_stat_drawn - ps5_previous_draws);
+    ps5_previous_draws = vk_stat_drawn;
+    ++ps5_picture_id;
+    VkResult ar = hold ? VK_NOT_READY : swapchain ? vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, f->acquired, VK_NULL_HANDLE, &index) : VK_ERROR_OUT_OF_DATE_KHR;
+#else
     VkResult ar = swapchain ? vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, f->acquired, VK_NULL_HANDLE, &index) : VK_ERROR_OUT_OF_DATE_KHR;
+#endif
     ps_t[1 + PS_ACQUIRE] = rt_clock_ns();
     int showing = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR;
     if (ar == VK_SUBOPTIMAL_KHR || ar == VK_ERROR_OUT_OF_DATE_KHR) recreate = 1;
+#ifndef __PROSPERO__
     Surface *src = find_color(guest);
+#endif
     Readback shot[4];
     int nshots = 0;
     char path[1024], window_path[1024] = "";
@@ -1877,6 +1950,9 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
             b.dstOffsets[0] = (VkOffset3D){(int32_t)fx, (int32_t)fy, 0};
             b.dstOffsets[1] = (VkOffset3D){(int32_t)(fx + fw), (int32_t)(fy + fh), 1};
             vkCmdBlitImage(c, src->image, VK_IMAGE_LAYOUT_GENERAL, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+#ifdef __PROSPERO__
+            composed = COMPOSE_GAME;
+#endif
         }
         image_layout(c, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         ps_t[1 + PS_RECORD] = rt_clock_ns();
@@ -1889,6 +1965,15 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
         if (present_test_ms()) Sleep(present_test_ms());
         VkResult pr = vkQueuePresentKHR(queue, &pi);
         ps_t[1 + PS_SHOW] = rt_clock_ns();
+#ifdef __PROSPERO__
+        static int reported_game_present;
+        if (!reported_game_present && composed == COMPOSE_GAME && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
+            reported_game_present = 1;
+            fprintf(stderr, "[vulkan] Presented a game render target (%ux%u) on the PS5 display (%ux%u)\n",
+                    src->hw, src->hh, swap_w, swap_h);
+        }
+        if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)
+#endif
         present_spacing();
         if (pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR) recreate = 1;
         else check(pr, "showing a frame");
@@ -1929,6 +2014,9 @@ static void vk_present_(u64 guest, u32 width, u32 height) {
     if (match_under_way()) chunk_spare();
     residents_retire();
     pipeline_cache_tick();
+#ifdef __PROSPERO__
+    ps5_vk_profile_capture();
+#endif
     leave();
 }
 
@@ -2021,6 +2109,9 @@ static Alloc dummy_image_mem[3];
 static VkImageView dummy_views[8];   /* by TEX_* (TEX_ARRAY_3D: none) */
 static VkSampler default_sampler, default_compare;
 
+#ifdef __PROSPERO__
+#define gpu_va_contig gpu_va_contiguous   /* (gpu.c: every page of it walked - a range there may have holes, or run past the address space) */
+#else
 /* Return guest address g if [va, va + size) maps contiguously from g; skip the second walk inside one 4 KB page. */
 static inline u64 gpu_va_contig(u64 va, u64 size) {
     if (!size) return 0;
@@ -2029,6 +2120,7 @@ static inline u64 gpu_va_contig(u64 va, u64 size) {
     if ((va & 0xFFF) + size <= 0x1000) return g;
     return gpu_va_to_guest(va + size - 1) == g + size - 1 ? g : 0;
 }
+#endif
 
 /* ---- guest memory that is gone ------------------------------------------------------------------------
  * A GPU address can still map guest memory the game has given back (svc UnmapPhysicalMemory decommits it;
@@ -2078,6 +2170,11 @@ static int gone_in(const void *p, size_t n) {
 /* n bytes of guest memory at host address src into dst: 0 (dst partly written) if any of it is gone. */
 static int guest_read(void *dst, const void *src, size_t n) {
     src = GPU_SEEN(src, n);
+#ifdef __PROSPERO__
+    if (rt_checked_guest_buffer(dst, src, n, 0, &gone.fault) >= 0) return 1;
+    gone_note();
+    return 0;
+#else
     volatile int ok = 1;
     int was = rt_probing;
     rt_probing = 1;
@@ -2093,11 +2190,17 @@ static int guest_read(void *dst, const void *src, size_t n) {
     rt_probing = was;
     if (!ok) gone_note();
     return ok;
+#endif
 }
 /* Whether a (a host copy) holds the n bytes of guest memory at src: 0 if they differ or some are gone. */
 static int guest_same(const void *a, const void *src, size_t n) {
     if (gone_in(src, n)) return 0;
     src = GPU_SEEN(src, n);
+#ifdef __PROSPERO__
+    int result = rt_checked_guest_buffer((void *)a, src, n, 1, &gone.fault);
+    if (result < 0) gone_note();
+    return result > 0;
+#else
     volatile int same = 0, ok = 1;
     int was = rt_probing;
     rt_probing = 1;
@@ -2115,13 +2218,26 @@ static int guest_same(const void *a, const void *src, size_t n) {
     rt_probing = was;
     if (!ok) { gone_note(); return 0; }
     return same;
+#endif
 }
 
 /* Copy guest GPU memory [va, va + size) into dst (zeros where unmapped or gone), as gpu_d3d11.c's read_gpu. */
-static void read_gpu(u64 va, u32 size, void *dst) {
-    if (!size) return;
-    u64 g = gpu_va_contig(va, size);
-    if (g && !gone_in(P(void, g), size) && guest_read(dst, P(void, g), size)) return;
+/* g is a complete translation for this read only. Do not memoize it across
+ * submissions. Partial and unreadable ranges keep the page fallback. */
+static int read_mapped_gpu(u64 va, u32 size, void *dst, u64 g) {
+    if (!size) return 0;
+    const u64 limit = 1ull << 40;
+    if (va >= limit) {
+        memset(dst, 0, size);
+        return 0;
+    }
+    if (size > limit - va) {
+        u32 inside = (u32)(limit - va);
+        memset((u8 *)dst + inside, 0, size - inside);
+        size = inside;
+        g = 0;
+    }
+    if (g && !gone_in(P(void, g), size) && guest_read(dst, P(void, g), size)) return 1;
     for (u32 done = 0; done < size;) {   /* (page by page: not one mapping, or some of it gone) */
         u32 n = 0x1000 - (u32)((va + done) & 0xFFF);
         if (n > size - done) n = size - done;
@@ -2129,6 +2245,11 @@ static void read_gpu(u64 va, u32 size, void *dst) {
         if (!p || gone_in(P(void, p), n) || !guest_read((u8 *)dst + done, P(void, p), n)) memset((u8 *)dst + done, 0, n);
         done += n;
     }
+    return 0;
+}
+
+static void read_gpu(u64 va, u32 size, void *dst) {
+    read_mapped_gpu(va, size, dst, gpu_va_contig(va, size));
 }
 
 static void kept_written(u64 lo, u64 hi);
@@ -2141,6 +2262,10 @@ static u64 any_gen;
 static struct { u64 lo, hi; } wrote_log[WROTE_LOG];
 static u64 write_seq, any_wseq;
 static u64 block_wseq[1 << 16];
+#ifdef __PROSPERO__
+static int ps5_check_write_block = 1, ps5_write_block_trial;
+static u64 ps5_write_block_hits;
+#endif
 #define KEPT_BLOCK(block) ((u32)((u64)(block) * 0x9E3779B97F4A7C15ull >> 48))
 static u64 writes_over(u64 g, u64 size) {
     u64 h = any_gen;
@@ -2151,6 +2276,19 @@ static int unwritten_since(u64 seq, u64 g, u64 size) {
     if (seq == write_seq) return 1;
     if (seq < any_wseq || !g || !size) return 0;
     if (write_seq - seq <= WROTE_LOG) {
+#ifdef __PROSPERO__
+        /* Also handle streams spanning several blocks when there are more
+         * log entries than blocks. A collision still takes the exact path. */
+        u64 first = g >> 16, last = (g + size - 1) >> 16;
+        if (ps5_check_write_block && last - first < 16 && last - first < write_seq - seq) {
+            u64 block = first;
+            while (block <= last && block_wseq[KEPT_BLOCK(block)] <= seq) ++block;
+            if (block > last) {
+                if (ps5_write_block_trial) ps5_write_block_hits++;
+                return 1;
+            }
+        }
+#endif
         u64 end = g + size;
         for (u64 s = seq; s < write_seq; s++) {
             u64 lo = wrote_log[s & (WROTE_LOG - 1)].lo, hi = wrote_log[s & (WROTE_LOG - 1)].hi;
@@ -2333,21 +2471,33 @@ static VkBufferView upload(u64 va, u32 size) {
         vk_stat_reused++;
         return u->view;
     }
+#ifdef __PROSPERO__
+    u64 g = gpu_va_contiguous(va, size);
+#else
     u64 g = gpu_va_contig(va, size);
     const u8 *src = g ? P(const u8, g) : NULL;
+#endif
     VkBuffer buf;
     VkDeviceSize off;
     VkBufferView sv = VK_NULL_HANDLE;
     u32 cap = padded;
     u8 *dst = slab_take(padded, &sv, &cap);
     if (!dst && !(dst = arena(padded, texel_align, &buf, &off))) return upload_lost(padded, "no upload memory left this frame");
+#ifdef __PROSPERO__
+    int reusable = read_mapped_gpu(va, size, dst, g);   /* (reused only when it was read whole, from one mapping) */
+#else
     read_gpu(va, size, dst);   /* (one copy where it maps in one piece; page by page, zeros where gone, if not) */
     if (src && gone_in(src, size)) src = NULL;   /* (some of it gone: not reused) */
+#endif
     if (cap > size) memset(dst + size, 0, cap - size);
     vk_stat_upload_bytes += padded;
     VkBufferView v = sv ? sv : arena_view(buf, off, padded);
     if (!v) return upload_lost(padded, "vkCreateBufferView failed");
+#ifdef __PROSPERO__
+    *u = (Upload){va, g, frames[frame_at].serial, gpu_stat_batches, write_seq, reusable ? writes_over(g, size) : 0, size, reusable ? v : VK_NULL_HANDLE};
+#else
     *u = (Upload){va, g, frames[frame_at].serial, gpu_stat_batches, write_seq, src ? writes_over(g, size) : 0, size, src ? v : VK_NULL_HANDLE};
+#endif
     return v;
 }
 
@@ -2363,6 +2513,13 @@ typedef struct Resident { u64 va, size, guest, seen, asked, used; VkDeviceSize b
 #define MAX_RESIDENTS 512
 static Resident residents[MAX_RESIDENTS];
 static u32 nresidents;   /* (slots in use up to here; a free one has no buffer) */
+#ifdef __PROSPERO__
+/* Only cache containment. Synchronization, refill and ownership checks
+ * remain at the call sites. All table mutations hold the renderer lock. */
+typedef struct { u64 va, size, revision; Resident *result; } ResidentQuery;
+static ResidentQuery resident_queries[1024];
+static u64 resident_revision = 1;
+#endif
 static u64 vk_stat_residents_made, vk_stat_resident_refills, vk_stat_skip_compute, vk_stat_flushes, vk_stat_residents_retired,
     vk_stat_learned, vk_stat_resident_copies, vk_stat_resident_flushed;
 static VkDeviceSize ssbo_align = 256;
@@ -2386,6 +2543,9 @@ static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Alloc *
 
 static void resident_drop(Resident *r) {
     if (!r->buf) return;
+#ifdef __PROSPERO__
+    ++resident_revision;
+#endif
     bury_grave((Grave){VK_NULL_HANDLE, r->buf, VK_NULL_HANDLE, r->mem});
     memset(r, 0, sizeof *r);
 }
@@ -2422,14 +2582,32 @@ static void resident_check(Resident *r) {
 }
 
 static Resident *resident_covering(u64 va, u64 size) {
+#ifdef __PROSPERO__
+    if (!size || va >= (1ull << 40) || size > (1ull << 40) - va) return NULL;
+    u32 slot = (u32)(((va ^ (size << 2)) * 0x9e3779b97f4a7c15ull) >> 54);
+    ResidentQuery *q = resident_queries + slot;
+    if (q->revision == resident_revision && q->va == va && q->size == size) return q->result;
+    Resident *hit = NULL;
+    for (u32 i = 0; i < nresidents; i++)
+        if (residents[i].buf && residents[i].va <= va && va + size <= residents[i].va + residents[i].size) {
+            hit = &residents[i];
+            break;
+        }
+    *q = (ResidentQuery){va, size, resident_revision, hit};
+    return hit;
+#else
     for (u32 i = 0; i < nresidents; i++)
         if (residents[i].buf && residents[i].va <= va && va + size <= residents[i].va + residents[i].size) return &residents[i];
     return NULL;
+#endif
 }
 
 /* The region holding [va, va + size), made (over any it overlaps, whose GPU data it keeps) if there is
  * none: NULL where memory is not one watched piece. */
 static Resident *resident_acquire(u64 va, u64 size) {
+#ifdef __PROSPERO__
+    if (!size || va >= (1ull << 40) || size > (1ull << 40) - va) return NULL;
+#endif
     Resident *r = resident_covering(va, size);
     if (r) { resident_check(r); return r; }
     u64 lo = va, hi = va + size;
@@ -2442,8 +2620,14 @@ static Resident *resident_acquire(u64 va, u64 size) {
             if (o->va + o->size > hi) { hi = o->va + o->size; again = 1; }
         }
     }
+#ifdef __PROSPERO__
+    if (hi <= lo || hi - lo > (256ull << 20)) return NULL;
+    u64 g = gpu_va_contiguous(lo, hi - lo);
+    if (!g || !watched(g, hi - lo)) return NULL;
+#else
     u64 g = gpu_va_to_guest(lo);
     if (!g || gpu_va_to_guest(hi - 1) != g + (hi - lo) - 1 || !watched(g, hi - lo) || hi - lo > (256ull << 20)) return NULL;
+#endif
     Resident *n = NULL, *lru = NULL;
     for (u32 i = 0; i < MAX_RESIDENTS && !n; i++) {
         if (i == nresidents) { n = &residents[nresidents++]; break; }
@@ -2456,6 +2640,9 @@ static Resident *resident_acquire(u64 va, u64 size) {
                                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VERTEX_USAGE, &made.mem);
     if (!made.buf) return NULL;
     *n = made;
+#ifdef __PROSPERO__
+    ++resident_revision;
+#endif
     watch_written(g, hi - lo, &n->seen);   /* (before reading: a write meanwhile is news next time) */
     resident_fill(n, 0, hi - lo);
     VkCommandBuffer c = outside();
@@ -2486,8 +2673,13 @@ static VkBufferView resident_texels(Resident *r, u64 va, u64 size, u32 *skip) {
 #define MAX_INPUTS 128
 static Resident inputs[MAX_INPUTS];
 static Resident *input_buffer(u64 va, u64 size) {
+#ifdef __PROSPERO__
+    u64 g = gpu_va_contiguous(va, size);
+    if (!g || !watched(g, size)) return NULL;
+#else
     u64 g = gpu_va_to_guest(va);
     if (!g || !size || !watched(g, size) || gpu_va_to_guest(va + size - 1) != g + size - 1) return NULL;
+#endif
     Resident *b = NULL, *lru = &inputs[0];
     for (u32 i = 0; i < MAX_INPUTS && !b; i++) {
         if (inputs[i].buf && inputs[i].va == va && inputs[i].size == size && inputs[i].guest == g) b = &inputs[i];
@@ -2625,7 +2817,13 @@ static void flush_wait(void) {
     submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
     u64 t0 = rt_clock_ns();
     check(vkWaitForFences(device, 1, &f->done, VK_TRUE, UINT64_MAX), "waiting for results");
+#ifdef __PROSPERO__
+    u64 elapsed = rt_clock_ns() - t0;
+    vk_ns_wait += elapsed;
+    ps5_command_fence_wait(elapsed);
+#else
     vk_ns_wait += rt_clock_ns() - t0;
+#endif
     vk_stat_flushes++;
 }
 
@@ -2693,7 +2891,11 @@ void vk_landing_report(void (*line)(const char *text));
 int vk_landing_status(char *text, size_t n);
 /* CreateThread for a thread that makes pipelines: with SSBU_VK_STACK_LANDING its landing made before it is returned. */
 static HANDLE compile_thread(SIZE_T stack, DWORD flags, LPTHREAD_START_ROUTINE fn, void *arg) {
+#ifdef __PROSPERO__
+    return CreateThread(NULL, stack, fn, arg, flags, NULL);
+#else
     return vk_landing_thread(stack, flags, fn, arg);
+#endif
 }
 
 /* (0.6.4) The arc of Zelda's down smash (effect P_ZeldaSmashLwArc, emitter arc1; pipeline 77f31e8d, vs 4ad57adbdfd50e81) is left out on
@@ -2827,11 +3029,46 @@ static int pipe_skip_listed(u32 sum, u64 vs, u64 ps) {
     return 0;
 }
 
+#ifdef __PROSPERO__
+/* PS5 has no Windows driver crash callback. Only a specific invalid-shader
+ * result identifies bad input. Never blacklist a device loss, OOM or exit. */
+static void pipeline_result(VkResult result, u64 key) {
+    if (result != VK_ERROR_INVALID_SHADER_NV || !key || auto_skip_off || !auto_skip_path[0]) return;
+    FILE *file = fopen(auto_skip_path, "a");
+    if (file) {
+        fprintf(file, "%016llx\n", (unsigned long long)key);
+        fclose(file);
+    }
+}
+#endif
+
+#ifdef __PROSPERO__
+/* Enqueueing first cannot pre-empt a graphics compile already in the
+ * driver. Keep one existing maker free for blocking compute in a fight.
+ * Outside fights it helps with normal preload work. Other workers can
+ * always take either kind, including when thread creation was limited. */
+static CONDITION_VARIABLE compute_jobs_cv = CONDITION_VARIABLE_INIT;
+static Job *last_urgent;
+static int has_compute_maker;
+static int ps5_maker_ready(int reserved) {
+    return jobs_head && (!reserved || last_urgent || !game_fight_on());
+}
+#endif
+
 static DWORD WINAPI maker_main(void *unused) {
     (void)unused;
+#ifdef __PROSPERO__
+    void *reserved = unused;   /* (the maker kept for a fight's compute programs: makers_start) */
+#endif
     for (;;) {
         AcquireSRWLockExclusive(&jobs_lock);
+#ifdef __PROSPERO__
+        while (!ps5_maker_ready(reserved != NULL))
+            SleepConditionVariableSRW(reserved ? &compute_jobs_cv : &jobs_cv, &jobs_lock, INFINITE, 0);
+        if (jobs_head == last_urgent) last_urgent = NULL;
+#else
         while (!jobs_head) SleepConditionVariableSRW(&jobs_cv, &jobs_lock, INFINITE, 0);
+#endif
         Job *j = jobs_head;
         jobs_head = j->next;
         if (!jobs_head) jobs_tail = NULL;
@@ -2841,18 +3078,31 @@ static DWORD WINAPI maker_main(void *unused) {
     }
 }
 
-static void job_add(Job *j) {
+static void enqueue_job(Job *j, int urgent) {   /* (urgent: at the front - the PS5's compute programs) */
     /* Thread creation can fail under memory pressure. Do not leave jobs queued forever. */
     if (!nmakers) { j->run(j); return; }
     j->next = NULL;
     InterlockedIncrement(&jobs_pending);
     AcquireSRWLockExclusive(&jobs_lock);
-    if (jobs_tail) jobs_tail->next = j;
-    else jobs_head = j;
-    jobs_tail = j;
+#ifdef __PROSPERO__
+    if (urgent && !last_urgent) last_urgent = j;
+#endif
+    if (urgent && jobs_head) {
+        j->next = jobs_head;
+        jobs_head = j;
+    } else {
+        if (jobs_tail) jobs_tail->next = j;
+        else jobs_head = j;
+        jobs_tail = j;
+    }
     ReleaseSRWLockExclusive(&jobs_lock);
+#ifdef __PROSPERO__
+    if (has_compute_maker && (urgent || !game_fight_on()))
+        WakeConditionVariable(&compute_jobs_cv);
+#endif
     WakeConditionVariable(&jobs_cv);
 }
+static void job_add(Job *j) { enqueue_job(j, 0); }
 
 static void makers_start(void) {
     u32 want = rt_cpu_count() / 2;
@@ -2860,10 +3110,19 @@ static void makers_start(void) {
     if (want > 6) want = 6;
     nmakers = 0;
     for (u32 i = 0; i < want; i++) {
-        HANDLE t = compile_thread(64ull << 20, STACK_SIZE_PARAM_IS_A_RESERVATION, maker_main, NULL);   /* (SSBU_VK_STACK_LANDING) */
+        void *reserved = NULL;   /* (the PS5: its last maker kept for a fight's compute programs) */
+#ifdef __PROSPERO__
+        if (i+1 == want && nmakers >= 3) reserved = &compute_jobs_cv;
+#endif
+        HANDLE t = compile_thread(64ull << 20, STACK_SIZE_PARAM_IS_A_RESERVATION, maker_main, reserved);   /* (SSBU_VK_STACK_LANDING) */
         if (!t) continue;
+#ifdef __PROSPERO__
+        if (reserved) has_compute_maker = 1;
+#endif
         nmakers++;
+#ifndef __PROSPERO__
         SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+#endif
         CloseHandle(t);
     }
     if (!nmakers) fprintf(stderr, "[vulkan] no compiler workers could start; compiling synchronously\n");
@@ -2879,6 +3138,95 @@ static int wait_makes(void) {
 static void wait_for(volatile LONG *state) {
     while (!*state) SwitchToThread();
 }
+#ifdef __PROSPERO__
+int game_fight_on(void);
+static u64 ps5_stage_deadline;
+static void ps5_save_stage_picks(void);
+/* The game thread publishes a deadline. Everything below describing the
+ * current picture belongs to the render thread, under the render lock. */
+static struct {
+    u64 epoch, longest_ns;
+    u32 shown, held, run, worst_run;
+    struct Ps5FpsWindow fps;
+    unsigned low_tenths;
+    u32 missing, partial, no_composite, recovered;
+} ps5_entry;
+
+static void ps5_stage_epoch(u64 until) {
+    if (ps5_entry.epoch == until) return;
+    memset(&ps5_entry, 0, sizeof ps5_entry);
+    ps5_entry.epoch = until;
+}
+
+static void ps5_stage_present(u64 elapsed) {
+    u64 until = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
+    if (!until) return;
+    ps5_stage_epoch(until);
+    ++ps5_entry.shown;
+    ps5_entry.run = 0;
+    if (elapsed > ps5_entry.longest_ns) ps5_entry.longest_ns = elapsed;
+    unsigned rate = ps5_fps_tenths(&ps5_entry.fps, elapsed);
+    if (rate && (!ps5_entry.low_tenths || rate < ps5_entry.low_tenths)) ps5_entry.low_tenths = rate;
+}
+
+/* The draw has no usable pipeline yet. Waiting at present cannot repair
+ * that recorded frame. Let the next game frame discover independent work
+ * while the existing compiler pool finishes this one. Match synchronization
+ * is handled by the game, independently of presentation. */
+static int ps5_stage_missing(void) {
+    u64 until = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
+    if (!until || game_fight_on() || rt_clock_ns() >= until) return 0;
+    ps5_stage_epoch(until);
+    ++ps5_entry.missing;
+    return 1;
+}
+
+static int ps5_incomplete_stage_frame(int composite, u64 drawn) {
+    u32 missing = ps5_entry.missing;
+    if (!missing) return 0;
+    ps5_entry.missing = 0;
+    u64 until = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
+    if (!until || until != ps5_entry.epoch || game_fight_on() ||
+        rt_clock_ns() >= until) return 0;
+    /* Only show a current full-screen color pass. After a missed refresh,
+     * prefer a moving scene with late effects to holding a run of pictures.
+     * Small workloads (such as a HUD alone) retain the original threshold. */
+    int complete = drawn >= (u64)missing * 15;
+    if (composite && (complete || (ps5_entry.run && drawn >= 64 && drawn >= (u64)missing * 3))) {
+        if (!complete) ++ps5_entry.recovered;
+        ++ps5_entry.partial;
+        return 0;
+    }
+    if (!composite) ++ps5_entry.no_composite;
+    ++ps5_entry.held;
+    if (++ps5_entry.run > ps5_entry.worst_run) ps5_entry.worst_run = ps5_entry.run;
+    return 1;
+}
+
+static void ps5_begin_stage_load(double seconds) {
+    /* The same wall-clock budget covers the warm list and new, first-use graphics. */
+    if (seconds > 30.0) seconds = 30.0;
+    u64 until = seconds > 0 ? rt_clock_ns() + (u64)(seconds * 1e9) : 0;
+    ps5_defer_shader_writes(until ? (unsigned)(seconds * 1000) : 0);
+    __atomic_store_n(&ps5_stage_deadline, until, __ATOMIC_RELEASE);
+}
+
+static void ps5_finish_stage_load(void) {
+    u64 until = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
+    if (!until || !__atomic_compare_exchange_n(&ps5_stage_deadline, &until, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    ps5_defer_shader_writes(0);
+    ps5_save_stage_picks();
+    ps5_stage_epoch(until);
+    fprintf(stderr, "[ps5-perf] Stage graphics: %u presented, %u held (longest run %u), "
+            "longest present gap %.1f ms, %u partial composites, %u recovered, %u missing composites\n",
+            ps5_entry.shown, ps5_entry.held, ps5_entry.worst_run, ps5_entry.longest_ns / 1e6,
+            ps5_entry.partial, ps5_entry.recovered, ps5_entry.no_composite);
+    if (ps5_entry.low_tenths)
+        fprintf(stderr, "[ps5-perf] Stage FPS low (rolling 1 s) %u.%u\n",
+                ps5_entry.low_tenths / 10, ps5_entry.low_tenths % 10);
+    ps5_stage_epoch(0);
+}
+#endif
 /* What each stage's constant buffer slot was given last in this frame, with a copy of the bytes (gpu_d3d11.c's
  * last_upload): the same bytes from the same place again - most of a frame's 64 KB program constants, outside
  * the write-watched area, so not kept - get the same view, compared rather than copied again. */
@@ -3022,6 +3370,9 @@ static u32 translation_input_read(void *user, u32 bank, u32 offset) {
 }
 typedef struct VShader {
     Job job;            /* (first: the job is the shader) */
+#ifdef __PROSPERO__
+    u64 queued_ns, started_ns;
+#endif
     TranslationInput *input;
     volatile LONG translated;
     u64 hash, table_hash;
@@ -3129,6 +3480,19 @@ static void *read_file(const char *path, size_t *size) {
 }
 
 /* bytes written to `path` through a file of this process's, then renamed (another process may write it too) */
+#ifdef __PROSPERO__
+static int write_file(const char *path, const void *data, size_t size) {   /* (1: written; ps5/shader_writer.h's queue asks) */
+    char tmp[1240];
+    snprintf(tmp, sizeof tmp, "%s.vk%lu.tmp", path, GetCurrentProcessId());
+    FILE *o = fopen(tmp, "wb");
+    if (o) {
+        int ok = fwrite(data, 1, size, o) == size;
+        if (!fclose(o) && ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) return 1;
+        DeleteFileA(tmp);
+    }
+    return 0;
+}
+#else
 static void write_file(const char *path, const void *data, size_t size) {
     char tmp[1240];
     snprintf(tmp, sizeof tmp, "%s.vk%lu.tmp", path, GetCurrentProcessId());
@@ -3138,6 +3502,7 @@ static void write_file(const char *path, const void *data, size_t size) {
         if (fclose(o) || !ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) DeleteFileA(tmp);
     }
 }
+#endif
 
 /* ---- the warm start's programs ---------------------------------------------------------------------- */
 /* The pipelines the game drew with are listed in a file (further down: the warm list), and made again at the
@@ -3298,6 +3663,7 @@ static char *translation_load(VShader *s) {
     return hlsl;
 }
 
+#ifndef __PROSPERO__   /* (the PS5: ps5/shader_writer.h's queue) */
 typedef struct TranslationSaveJob {
     Job job;
     char path[1200];
@@ -3310,6 +3676,7 @@ static void translation_save_job(Job *job) {
     write_file(save->path, save->data, save->size);
     free(save);
 }
+#endif
 
 static void translation_save(const VShader *s, const char *hlsl) {
     /* Jump-table translations depend on live constant buffers; never reuse those by program alone. */
@@ -3320,6 +3687,12 @@ static void translation_save(const VShader *s, const char *hlsl) {
     head.magic = 0x54564b4f; head.version = 1; head.info_size = sizeof(ShaderInfo); head.bytes = (u32)bytes;
     head.info = s->info;
     head.checksum = desc_hash(&head.info, sizeof head.info) ^ desc_hash(hlsl, bytes);
+#ifdef __PROSPERO__
+    char path[1200];
+    translation_path(path, sizeof path, s);
+    if (s->stage == SHADER_COMPUTE) ps5_cache_compute(path, &head, sizeof head, hlsl, bytes);
+    else ps5_cache_shader(path, &head, sizeof head, hlsl, bytes);
+#else
     TranslationSaveJob *save = malloc(sizeof *save + sizeof head + bytes);
     if (!save) return;
     save->job.run = translation_save_job;
@@ -3328,6 +3701,7 @@ static void translation_save(const VShader *s, const char *hlsl) {
     memcpy(save->data + sizeof head, hlsl, bytes);
     translation_path(save->path, sizeof save->path, s);
     job_add(&save->job);
+#endif
 }
 
 
@@ -3348,7 +3722,14 @@ static int spirv_glslang(VShader *s, const char *hlsl, SpirvCode *spv) {
         fprintf(stderr, "[vulkan] %s: glslang failed: %.500s\n", s->name, err);
         return 0;
     }
+#ifdef __PROSPERO__
+    /* The module can be created immediately from memory. The optional disk
+     * copy should never hold up a draw or reuse the worker doing that draw. */
+    if (s->stage == SHADER_COMPUTE) ps5_cache_compute(path, NULL, 0, spv->code, spv->size);
+    else ps5_cache_shader(path, NULL, 0, spv->code, spv->size);
+#else
     write_file(path, spv->code, spv->size);
+#endif
     return 1;
 }
 
@@ -3358,10 +3739,44 @@ static int spirv_vkd3d(VShader *s, const char *hlsl, SpirvCode *spv);
 
 /* The program as SPIR-V (spirv_glslang or spirv_vkd3d), as a shader module (and a compute program's pipeline). */
 static int compute_guilty(u64 hash);   /* (below, with the suspects) */
+#ifdef __PROSPERO__
+/* The consumer needs the result, not the worker's subsequent cache
+ * bookkeeping. Pair state publication with the waiter under one lock,
+ * including warm hits, translation failures and failed pipelines. */
+static CONDITION_VARIABLE ps5_compute_ready = CONDITION_VARIABLE_INIT;
+static void ps5_publish_compute(volatile LONG *state, LONG result) {
+    AcquireSRWLockExclusive(&jobs_lock);
+    InterlockedExchange(state, result);
+    WakeAllConditionVariable(&ps5_compute_ready);
+    ReleaseSRWLockExclusive(&jobs_lock);
+}
+static void ps5_wait_compute(volatile LONG *state) {
+    u64 start = rt_clock_ns(), until = start + 250000000ull;
+    AcquireSRWLockExclusive(&jobs_lock);
+    while (!__atomic_load_n(state, __ATOMIC_ACQUIRE)) {
+        u64 now = rt_clock_ns();
+        if (now >= until) break;
+        DWORD ms = (DWORD)((until - now + 999999) / 1000000);
+        if (!SleepConditionVariableSRW(&ps5_compute_ready, &jobs_lock, ms, 0)) break;
+    }
+    ReleaseSRWLockExclusive(&jobs_lock);
+    ps5_command_compile_wait(rt_clock_ns() - start);
+}
+#endif
+
+static void shader_result(VShader *s, LONG result) {
+#ifdef __PROSPERO__
+    if (s->stage == SHADER_COMPUTE) {
+        ps5_publish_compute(&s->state, result);
+        return;
+    }
+#endif
+    InterlockedExchange(&s->state, result);
+}
 static void shader_make(VShader *s, const char *hlsl) {
     SpirvCode spv;
     if (!(glslang_for(s->stage) ? spirv_glslang(s, hlsl, &spv) : spirv_vkd3d(s, hlsl, &spv))) {
-        InterlockedExchange(&s->state, 2);
+        shader_result(s, 2);
         return;
     }
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, spv.size, spv.code};
@@ -3377,16 +3792,25 @@ static void shader_make(VShader *s, const char *hlsl) {
         else {
             VkPipelineCache cache = pc_make_begin(MAKE_DRAWN);
             making_begin(MAKING_COMPUTE, 0, s->hash, 0);   /* (for a crash report) */
+#ifdef __PROSPERO__
+            VkResult result = vkCreateComputePipelines(device, cache, 1, &cpi, NULL, &s->compute);
+            made = result == VK_SUCCESS;
+#else
             made = vkCreateComputePipelines(device, cache, 1, &cpi, NULL, &s->compute) == VK_SUCCESS;
+#endif
             making_end();
             pc_make_end(made);
+#ifdef __PROSPERO__
+            if (!made) pipeline_result(result, s->hash);
+#endif
             if (!made) fprintf(stderr, "[vulkan] %s: cannot make its pipeline\n", s->name);
         }
     }
-    InterlockedExchange(&s->state, made ? 1 : 2);   /* (the module written before: a full barrier) */
+    shader_result(s, made ? 1 : 2);   /* (the module written before: a full barrier) */
 }
 
 static int spirv_vkd3d(VShader *s, const char *hlsl, SpirvCode *spv) {
+#ifndef __PROSPERO__
     char path[1200];
     shader_cache_file(path, sizeof path, cache_dir(), s->stage, s->hash, s->vs_outputs, s->table_hash);
     size_t size = 0;
@@ -3412,6 +3836,11 @@ static int spirv_vkd3d(VShader *s, const char *hlsl, SpirvCode *spv) {
     else free(dxbc);
     if (!ok) fprintf(stderr, "[vulkan] %s: no SPIR-V: %.400s\n", s->name, err);
     return ok;
+#else
+    /* PS5 builds link glslang and glslang_for() selects it for all stages. */
+    (void)s; (void)hlsl; (void)spv;
+    return 0;
+#endif
 }
 
 /* ---- the stored descriptions (gpu_shader_info.h) ----------------------------------------------------------------------
@@ -3489,6 +3918,10 @@ static void info_note(VShader *s) {
 
 static void shader_job(Job *j) {
     VShader *s = (VShader *)j;
+#ifdef __PROSPERO__
+    if (s->stage == SHADER_COMPUTE)
+        __atomic_store_n(&s->started_ns, rt_clock_ns(), __ATOMIC_RELEASE);
+#endif
     TranslationInput *in = s->input;
     if (s->glslang && info_take(s, 1)) { translation_input_free(in); s->input = NULL; return; }
     char *hlsl = s->glslang ? translation_load(s) : NULL;
@@ -3516,7 +3949,7 @@ static void shader_job(Job *j) {
     InterlockedExchange(&s->translated, 1);
     if (s->info.unsupported[0]) fprintf(stderr, "[gfx] %s: %s\n", s->name, s->info.unsupported);
     if (!hlsl) {
-        InterlockedExchange(&s->state, 2);
+        shader_result(s, 2);
         InterlockedIncrement64((volatile LONG64 *)&vk_stat_shader_failures);
         return;
     }
@@ -3538,7 +3971,7 @@ static void shader_job(Job *j) {
             s->prog = &w->prog;
             s->compute = w->compute;
             InterlockedIncrement64((volatile LONG64 *)&vk_stat_warm_taken);
-            InterlockedExchange(&s->state, 1);
+            shader_result(s, 1);
         }
     }
     if (!s->state) shader_make(s, hlsl);
@@ -3652,6 +4085,12 @@ static VShader *find_shader_new(u64 g, int stage, u32 vs_outputs, const CbBindin
     if (!in) { InterlockedExchange(&s->state, 2); vk_stat_shader_failures++; return s; }
     s->input = in;
     s->job.run = shader_job;
+#ifdef __PROSPERO__
+    if (stage == SHADER_COMPUTE) {
+        s->queued_ns = rt_clock_ns();
+        enqueue_job(&s->job, 1);
+    } else
+#endif
     job_add(&s->job);
     u64 t_translated = t_new, t_wait_start = rt_clock_ns();
     int warm_state = -1;
@@ -3659,7 +4098,19 @@ static VShader *find_shader_new(u64 g, int stage, u32 vs_outputs, const CbBindin
     else if (stage == SHADER_COMPUTE) {
         /* (as before: a compute program is waited for up to 250 ms - a skipped launch leaves its outputs, skinned
          * vertices and learned stores, unwritten for a frame; draws are not waited for) */
+#ifdef __PROSPERO__
+        ps5_wait_compute(&s->state);
+        u64 done = rt_clock_ns();
+        if (done - s->queued_ns >= 16000000ull && ps5_frame_profile_enabled()) {
+            u64 started = __atomic_load_n(&s->started_ns, __ATOMIC_ACQUIRE);
+            if (!started || started > done) started = done;
+            fprintf(stderr, "[ps5-perf] Compute first use: queue %.2f ms, worker wait %.2f ms, state %d\n",
+                    (started - s->queued_ns) / 1e6, (done - started) / 1e6,
+                    (int)__atomic_load_n(&s->state, __ATOMIC_ACQUIRE));
+        }
+#else
         for (u64 until = rt_clock_ns() + 250000000ull; !s->state && pc_hold != 2 && rt_clock_ns() < until;) SwitchToThread();   /* (nor a save) */
+#endif
     }
     if (vk_gated) {
         u64 t_done = rt_clock_ns();
@@ -3750,6 +4201,10 @@ static VkImageView make_view(VkImage image, VkImageViewType type, VkFormat forma
 
 typedef struct Texture {
     u64 guest, size, sample_hash, seen, used, asked;
+#ifdef __PROSPERO__
+    u64 va;           /* (its GPU address: a texture of pages apart is read through it, and is never watched) */
+    int contiguous;
+#endif
     u32 tic[8];
     int watched, stale, is3d, cube, is1d;
     u32 levels, layers;
@@ -3763,6 +4218,12 @@ typedef struct Texture {
 #define MAX_TEXTURES 4096
 static Texture textures[MAX_TEXTURES];
 static u32 ntextures;
+#ifdef __PROSPERO__
+static void ps5_invalidate_skin_size(size_t size) {
+    for (u32 i = 0; i < ntextures; ++i)
+        if (textures[i].image && textures[i].size == size) textures[i].stale = 1;
+}
+#endif
 #define TEXTURE_INDEX 16384
 static u16 texture_index[TEXTURE_INDEX];
 static u32 texture_index_adds;
@@ -3827,14 +4288,79 @@ static int blocks_need_punch(int nvn, const u8 *blk, u64 nblocks) {
     }
     return 0;
 }
+#ifdef __PROSPERO__
+static int watched(u64 g, u64 size) {
+    return g >= ALIAS_BASE && g < ALIAS_BASE + ALIAS_SIZE && size <= ALIAS_BASE + ALIAS_SIZE - g;
+}
+#else
 static int watched(u64 g, u64 size) { return g >= ALIAS_BASE && g + size <= ALIAS_BASE + ALIAS_SIZE; }
-static u64 sample_hash(u64 g, u64 size) {
+#endif
+/* at: the texture's guest address; on the PS5 its GPU address (a range that may have holes or go past the address
+ * space: read as the uploads are). */
+static u64 sample_hash(u64 at, u64 size) {
     u64 h = 1469598103934665603ull;
-    const u8 *p = P(u8, g);
+#ifdef __PROSPERO__
+    u64 step = size / 64 ? size / 64 : 1;
+    for (u64 i = 0; i < size; i += step) {
+        u64 off = i & ~7ull, value = 0;
+        u32 n = size - off < sizeof value ? (u32)(size - off) : sizeof value;
+        read_gpu(at + off, n, &value);
+        h = (h ^ value) * 1099511628211ull;
+    }
+#else
+    const u8 *p = P(u8, at);
     u64 step = size / 64 ? size / 64 : 1;
     for (u64 i = 0; i < size; i += step) { u64 v; memcpy(&v, p + (i & ~7ull), 8); h = (h ^ v) * 1099511628211ull; }
+#endif
     return h;
 }
+#ifdef __PROSPERO__
+static int ps5_sample_batched = 1, ps5_sample_trial, ps5_sample_failed;
+static u64 ps5_sample_fast, ps5_sample_direct, ps5_sample_checked;
+
+/* floor(size / 64), or 1, gives at most 127 samples (at size 127).
+ * Only the sampled bytes need mappings. Use the ordinary page reader for an
+ * unaligned word that straddles pages and whenever a sampled mapping is lost. */
+static int mapped_texture_samples(u64 va, u64 size, u64 contiguous_guest, uint64_t *hash) {
+    const void *words[127];
+    u64 step = size >= 64 ? size / 64 : 1;
+    unsigned n = 0;
+    for (u64 i = 0; i < size; i += step) {
+        u64 offset = i & ~7ull;
+        u64 address = va + offset;
+        size_t bytes = size - offset < 8 ? (size_t)(size - offset) : 8;
+        if ((address & 0xfff) + bytes > 0x1000) return 0;
+        u64 guest = contiguous_guest ? contiguous_guest + offset : gpu_va_to_guest(address);
+        const void *src = guest ? P(const void, guest) : NULL;
+        if (src && (((uintptr_t)src & 0xfff) + bytes > 0x1000)) return 0;
+        words[n++] = src && !gone_in(src, bytes) ? src : NULL;
+    }
+    if (rt_checked_texture_samples(hash, words, size, &gone.fault) >= 0) return 1;
+    gone_note();
+    return 0;
+}
+
+static u64 texture_sample_hash(u64 va, u64 size, u64 contiguous_guest) {
+    if (ps5_sample_batched && !ps5_sample_failed) {
+        uint64_t hash;
+        if (mapped_texture_samples(va, size, contiguous_guest, &hash)) {
+            ++ps5_sample_fast;
+            if (ps5_sample_trial && (ps5_sample_fast & 127) == 1) {
+                u64 direct = sample_hash(va, size);
+                ++ps5_sample_checked;
+                if (direct != hash) {
+                    ps5_sample_failed = 1;
+                    fprintf(stderr, "[ps5-perf] Texture samples differed; using individual reads\n");
+                }
+                return direct;
+            }
+            return hash;
+        }
+    }
+    ++ps5_sample_direct;
+    return sample_hash(va, size);
+}
+#endif
 static void warn_texture(const TextureDesc *d) {
     static u32 seen[64], n;
     u32 key = d->format | d->type << 8 | d->header_version << 12;
@@ -4066,8 +4592,16 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
     if (is3d) layers = 1;
     if (!layers) layers = 1;
     u64 size = is3d ? texture_3d_size(&d) : texture_layer_size(&d) * layers;
+#ifdef __PROSPERO__   /* (a header past the address space, or a range with holes: read page by page, never watched) */
+    if (!size || size >= (1ull << 31) || d.address >= (1ull << 40) || size > (1ull << 40) - d.address ||
+        (d.header_version == 2 && d.pitch < (d.width + d.bw - 1) / d.bw * d.bytes)) return VK_NULL_HANDLE;
+    int contiguous = gpu_va_contiguous(d.address, size) == g;
+    int watch = contiguous && watched(g, size);
+    u64 sh = watch ? 0 : texture_sample_hash(d.address, size, contiguous ? g : 0);
+#else
     int watch = watched(g, size);
     u64 sh = watch ? 0 : sample_hash(g, size);
+#endif
 #ifdef __linux__
     u64 guest_at = g;
     if (gpu_apart_on && !watch) gpu_apart_missed(g, size);
@@ -4078,14 +4612,30 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
             hit->asked = gfx_stat_presented;
             if (watch_written(hit->guest, hit->size, &hit->seen)) hit->stale = 1;
         }
+#ifdef __PROSPERO__
+        if (!hit->stale && hit->contiguous == contiguous && hit->watched == watch && (watch || hit->sample_hash == sh)) {
+            hit->used = ++tick; got_texture = hit; return texture_view(hit, shader_type);
+        }
+#else
         if (watch ? !hit->stale : hit->sample_hash == sh) { hit->used = ++tick; got_texture = hit; return texture_view(hit, shader_type); }
-        free_slot = hit;
+#endif
+    free_slot = hit;
     } else
         for (u32 i = 0; i < ntextures; i++) {
             Texture *t = &textures[i];
             if (!t->image) { if (!free_slot) free_slot = t; continue; }
             if (!lru || t->used < lru->used) lru = t;
         }
+#ifdef __PROSPERO__
+    /* A PS5 guest allocation may be released while a texture is uploading.
+     * Snapshot it through the same page reader as other Vulkan uploads. */
+    u8 *snapshot = malloc((size_t)size);
+    if (!snapshot) return VK_NULL_HANDLE;
+    read_gpu(d.address, (u32)size, snapshot);
+    if (!is3d && !want1d && !depth24 && layers == 1)
+        ps5_skin_upload(snapshot, (size_t)size, d.width, d.height);
+    const u8 *src = snapshot;
+#endif
     Texture *t = free_slot;
     if (!t) t = ntextures < MAX_TEXTURES ? &textures[ntextures++] : lru;
     texture_drop(t);
@@ -4107,6 +4657,13 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
             : d.dxgi == DXGI_FORMAT_BC3_UNORM_SRGB ? 0x48 : d.dxgi == DXGI_FORMAT_BC7_UNORM_SRGB ? 0x4E : 0;
     /* ASTC (Mii eyes, eyebrows, mouths): no format on a PC GPU, always decoded here, never punched */
     if (d.astc && !is3d && !want1d) nvn = (int)d.astc;
+#ifdef __PROSPERO__
+    u64 conversion_start = nvn ? rt_clock_ns() : 0;
+    if (nvn && !d.astc && !is3d && (d.width > 512 || d.height > 512) &&
+        d.width <= 1024 && d.height <= 1024 && d.bw == 4 && d.bh == 4 &&
+        d.bytes == (nvn == 0x46 ? 8 : 16) && !ps5_bc_needs_rgba(nvn, src, (size_t)size))
+        nvn = 0;
+#endif
     if (nvn && !is3d && (d.astc || (d.width <= 1024 && d.height <= 1024)) && (rgba = calloc(levels * layers, sizeof *rgba)) != NULL) {
         int ok = 1, punched = 0;
         if (!d.astc && (d.width > 512 || d.height > 512) && tex_scan()) {   /* (kept only when punched: asked of the blocks first) */
@@ -4116,7 +4673,11 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
                 u64 n = (u64)((w + d.bw - 1) / d.bw) * ((h + d.bh - 1) / d.bh);
                 u8 *blk = malloc((size_t)n * d.bytes + 64);
                 if (!blk) { need = 1; break; }
+#ifdef __PROSPERO__
+                texture_read_bytes(&d, src, i / levels, l, blk);
+#else
                 texture_read(&d, TEX_FROM, i / levels, l, blk);
+#endif
                 need = blocks_need_punch(nvn, blk, n);
                 free(blk);
             }
@@ -4128,7 +4689,15 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
             rgba[i] = malloc((size_t)w * h * 4);
             if (!blk || !rgba[i]) ok = 0;
             else {
+#ifdef __PROSPERO__
+                texture_read_bytes(&d, src, i / levels, l, blk);
+                if (nvn == 0x4e && d.bw == 4 && d.bh == 4 && d.bytes == 16 &&
+                    levels == 1 && layers == 1 && ps5_stock_pad_art(blk, w, h))
+                    ps5_pad_diagram(rgba[i]);
+                else
+#else
                 texture_read(&d, TEX_FROM, i / levels, l, blk);
+#endif
                 if (tex_decode_rgba8(nvn, blk, (int)w, (int)h, rgba[i])) ok = 0;
                 else if (!d.astc) punched += punch_clear_texels(rgba[i], w * h);
             }
@@ -4144,7 +4713,13 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
             vk_stat_cpu_decoded++;
         }
     }
+#ifdef __PROSPERO__
+    if (conversion_start) ps5_command_texture_time(rt_clock_ns() - conversion_start);
+#endif
     if (d.astc && !rgba) {   /* (the blocks are no RGBA8 image: nothing to show) */
+#ifdef __PROSPERO__
+        free(snapshot);
+#endif
         t->image = VK_NULL_HANDLE;
         t->guest = 0;
         warn_texture(&d);
@@ -4160,7 +4735,7 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
     u32 nregions = is3d ? 1 : levels * layers;
     VkBufferImageCopy *regions = calloc(nregions, sizeof *regions);
     VkDeviceSize total = 0;
-    for (u32 i = 0; i < nregions; i++) {
+    for (u32 i = 0; regions && i < nregions; i++) {
         u32 l = i % levels;
         u32 w = (d.width >> l) ? d.width >> l : 1, h = (d.height >> l) ? d.height >> l : 1;
         u64 bytes = is3d ? texture_3d_size(&d) : rgba ? (u64)w * h * 4 : (u64)((w + d.bw - 1) / d.bw) * ((h + d.bh - 1) / d.bh) * d.bytes;
@@ -4174,6 +4749,9 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
     u8 *data = regions && total < (1ull << 31) ? arena(total, 16, &buf, &off) : NULL;
     if (data) t->image = make_image(&ici, &t->alloc);
     if (!data || !t->image) {
+#ifdef __PROSPERO__
+        free(snapshot);
+#endif
         for (u32 i = 0; rgba && i < nregions; i++) free(rgba[i]);
         free(rgba);
         free(regions);
@@ -4183,9 +4761,15 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
         return VK_NULL_HANDLE;
     }
     for (u32 i = 0; i < nregions; i++) {
+#ifdef __PROSPERO__
+        if (is3d) texture_read_3d_bytes(&d, src, data + regions[i].bufferOffset);
+        else if (rgba) { memcpy(data + regions[i].bufferOffset, rgba[i], (size_t)regions[i].imageExtent.width * regions[i].imageExtent.height * 4); free(rgba[i]); }
+        else texture_read_bytes(&d, src, i / levels, i % levels, data + regions[i].bufferOffset);
+#else
         if (is3d) texture_read_3d(&d, TEX_FROM, data + regions[i].bufferOffset);
         else if (rgba) { memcpy(data + regions[i].bufferOffset, rgba[i], (size_t)regions[i].imageExtent.width * regions[i].imageExtent.height * 4); free(rgba[i]); }
         else texture_read(&d, TEX_FROM, i / levels, i % levels, data + regions[i].bufferOffset);
+#endif
         if (depth24) {   /* 24-bit depth words (stencil above) to floats */
             u32 *wd = (u32 *)(data + regions[i].bufferOffset);
             for (u64 j = 0, nw = (u64)regions[i].imageExtent.width * regions[i].imageExtent.height; j < nw; j++) {
@@ -4195,6 +4779,9 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
         }
         regions[i].bufferOffset += off;
     }
+#ifdef __PROSPERO__
+    free(snapshot);
+#endif
     free(rgba);
     vk_stat_upload_bytes += total;
     VkCommandBuffer c = outside();
@@ -4204,6 +4791,9 @@ static VkImageView get_texture(const u32 *tic, u32 shader_type, float *scale, Su
     gpu_time_point(c, "texture upload", total);
     free(regions);
     t->guest = g; t->size = size; t->watched = watch; t->stale = 0; t->asked = gfx_stat_presented;
+#ifdef __PROSPERO__
+    t->va = d.address; t->contiguous = contiguous;
+#endif
     memcpy(t->tic, tic, 32); t->sample_hash = sh; t->used = ++tick;
     t->is1d = want1d; t->aspect = aspect;
     if (depth24) vk_stat_depth_textures++;
@@ -4248,7 +4838,11 @@ static VkImageView texture_of(const u32 *tic, u32 type, float *scale, Surface **
         return m->view;
     }
     VkImageView v = get_texture(tic, type, scale, rt_out);
+#ifdef __PROSPERO__
+    if (v && got_texture && got_texture->contiguous && !*rt_out && got_texture->size <= (4u << 20)) {
+#else
     if (v && got_texture && !*rt_out && got_texture->size <= (4u << 20)) {   /* (a bigger one: its sample hashed instead, as before) */
+#endif
         memcpy(m->tic, tic, 32);
         m->type = type; m->batch = gpu_stat_batches; m->gen = tex_gen; m->t = got_texture; m->view = v;
         m->wseq = write_seq;
@@ -4516,6 +5110,9 @@ static void pipe_make(Pipe *e) {
     }
     prog_give(vs, st[0].module != VK_NULL_HANDLE);
     if (ps) prog_give(ps, st[1].module != VK_NULL_HANDLE);
+#ifdef __PROSPERO__
+    if (r != VK_SUCCESS) pipeline_result(r, sum);
+#endif
     InterlockedAdd64(&pipeline_ns, (LONG64)(rt_clock_ns() - t0));
     if (r != VK_SUCCESS) {
         static volatile LONG told;
@@ -4550,6 +5147,9 @@ static void make_note_pipe(const Pipe *e, int made, double ms);
 /* The pipeline for these shaders and this state, or NULL while a maker makes it (or if it cannot be made). */
 static u64 vk_stat_warm_used;
 static int warm_list_on(void);
+#ifdef __PROSPERO__
+static void ps5_remember_pipe(const Pipe *e);
+#endif
 static VkPipeline get_pipeline(const PipeKey *k, const VShader *vs, const VShader *ps) {
     u32 h0 = desc_hash(k, sizeof *k) & (PIPE_SLOTS - 1), h = h0;
     Pipe *e = NULL;
@@ -4588,7 +5188,14 @@ static VkPipeline get_pipeline(const PipeKey *k, const VShader *vs, const VShade
     u64 t_wait = rt_clock_ns();
     int first_wait = e->state == 0 && (made || !e->waited);
     if (e->state == 0 && wait_makes()) wait_for(&e->state);
+#ifdef __PROSPERO__
+    if ((made || first_wait) && e->listable && e->state == 1 && rt_clock_ns()-t_wait >= 20000000 &&
+        __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE)) ps5_remember_pipe(e);
+#endif
     if (vk_gated && (made || first_wait)) make_note_pipe(e, made, (rt_clock_ns() - t_wait) / 1e6);
+#ifdef __PROSPERO__
+    if (!__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) && ps5_stage_missing() && made && e->listable) ps5_remember_pipe(e);
+#endif
     if (e->state == 1) return e->pipe;
     e->out++;
     return VK_NULL_HANDLE;
@@ -4718,14 +5325,59 @@ static u32 pipe_sum(const Pipe *e) {
     return desc_hash(&r.vs, sizeof r - offsetof(WarmRecord, vs));
 }
 
+#ifdef __PROSPERO__
+/* Only the cache worker touches warm_file after warm_list_open. Previously
+ * every new record held warm_list_lock across fflush, blocking lookups on
+ * the render thread even after the pipeline was compiled. */
+static int ps5_append_warm(const char *unused, const void *data, size_t bytes) {
+    (void)unused;
+    return warm_file && !(bytes % sizeof(WarmRecord)) &&
+           fwrite(data, 1, bytes, warm_file) == bytes && !fflush(warm_file);
+}
+
+/* Remember checksums of slow first draws, never driver handles. These are
+ * hints for ordering already validated records within the existing budget. */
+enum { PS5_STAGE_PICKS = 192 };
+static struct { u32 version, n, sums[PS5_STAGE_PICKS]; } ps5_picks;
+static SRWLOCK ps5_pick_lock = SRWLOCK_INIT;
+static int ps5_pick_changed;
+static char ps5_pick_path[1100];
+
+static void ps5_remember_pipe(const Pipe *e) {
+    u32 sum = pipe_sum(e);
+    AcquireSRWLockExclusive(&ps5_pick_lock);
+    u32 i = 0;
+    while (i < ps5_picks.n && ps5_picks.sums[i] != sum) ++i;
+    if (i == ps5_picks.n && i < PS5_STAGE_PICKS) ++ps5_picks.n;
+    if (i == PS5_STAGE_PICKS) --i;
+    memmove(ps5_picks.sums+1, ps5_picks.sums, i * sizeof(u32));
+    ps5_picks.sums[0] = sum;
+    ps5_pick_changed = 1;
+    ReleaseSRWLockExclusive(&ps5_pick_lock);
+}
+
+static void ps5_save_stage_picks(void) {
+    AcquireSRWLockExclusive(&ps5_pick_lock);
+    if (ps5_pick_changed && ps5_pick_path[0] &&
+        ps5_cache_shader(ps5_pick_path, NULL, 0, &ps5_picks, sizeof ps5_picks)) ps5_pick_changed = 0;
+    ReleaseSRWLockExclusive(&ps5_pick_lock);
+}
+#endif
+
 static void warm_list_add(WarmRecord *r) {
     r->sum = desc_hash(&r->vs, sizeof *r - offsetof(WarmRecord, vs));
     AcquireSRWLockExclusive(&warm_list_lock);
+#ifdef __PROSPERO__
+    int queue = warm_file && warm_see(r);
+    ReleaseSRWLockExclusive(&warm_list_lock);
+    if (queue) ps5_cache_records(ps5_append_warm, r, sizeof *r);
+#else
     if (warm_file && warm_see(r)) {
         fwrite(r, sizeof *r, 1, warm_file);
         fflush(warm_file);
     }
     ReleaseSRWLockExclusive(&warm_list_lock);
+#endif
 }
 static void warm_list_pipe(const Pipe *e) {
     WarmRecord r;
@@ -4824,6 +5476,9 @@ static void warm_list_open(void) {
     size_t ship_size = 0;
     u8 *ship = NULL;
     if (slash) { strcpy(slash + 1, "vulkan_pipelines.warm"); ship = read_file(shipped, &ship_size); }
+#ifdef __PROSPERO__
+    if (!ship) ship = read_file("/app0/media/vulkan_pipelines.warm", &ship_size);
+#endif
     if (!ship) ship = read_file("media/vulkan_pipelines.warm", &ship_size);
     /* (made on NVIDIA under one translator: its records serve every card and translator, #353 - taken with this start's header) */
     if (ship && (ship_size < sizeof head || !warm_head_fits(ship, &head))) { free(ship); ship = NULL; }
@@ -5024,6 +5679,44 @@ static u32 warm_group_add(u32 kind, u64 key, u64 key2) {
     warm_groups[warm_ngroups].key2 = key2;
     return warm_ngroups++;
 }
+#ifdef __PROSPERO__
+static u32 ps5_history_group;
+enum { PS5_PICKED_COMPUTE = 128 };   /* (the newest compute records, put first) */
+static void ps5_prioritize_stage_picks(void) {
+    snprintf(ps5_pick_path, sizeof ps5_pick_path, "%s/ssu_stage_picks.bin", cache_dir());
+    FILE *f = fopen(ps5_pick_path, "rb");
+    int valid = f && fread(&ps5_picks, sizeof ps5_picks, 1, f) == 1 &&
+                ps5_picks.version == WARM_LIST_VERSION && ps5_picks.n <= PS5_STAGE_PICKS;
+    if (f) fclose(f);
+    if (!valid) {
+        memset(&ps5_picks, 0, sizeof ps5_picks);
+        ps5_picks.version = WARM_LIST_VERSION;
+    }
+    u32 *idx = malloc((PS5_STAGE_PICKS + PS5_PICKED_COMPUTE) * sizeof *idx);
+    if (!idx) return;
+    /* warm_taken still deduplicates records shared with stage/fighter groups. */
+    u32 n = 0;
+    /* The scene can wait up to 250 ms on a new compute pipeline. Prefer
+     * recently used compute records during menu time. warm_taken gives the
+     * regular group credit too, without changing its synchronization. */
+    for (u32 j = warm_nrecords; j && n < PS5_PICKED_COMPUTE; --j)
+        if (warm_records[j-1].kind == 2) idx[n++] = j-1;
+    u32 compute = n;
+    for (u32 k = 0; k < ps5_picks.n; ++k)
+        for (u32 j = 0; j < warm_nrecords; ++j)
+            if (warm_records[j].kind == 1 && warm_records[j].sum == ps5_picks.sums[k]) {
+                idx[n++] = j;
+                break;
+            }
+    fprintf(stderr, "[ps5-perf] Prioritized %u compute and %u previous slow stage pipelines\n", compute, n - compute);
+    /* A match must never wait for an unrelated stage from this history. */
+    u32 group = n ? warm_group_add(WG_MAYBE, UINT64_MAX, 0) : WG_COMMON;
+    if (group == WG_COMMON) { free(idx); return; }
+    ps5_history_group = group;
+    warm_groups[group].idx = idx;
+    warm_groups[group].cap = warm_groups[group].n = n;
+}
+#endif
 
 /* A group the warm threads take records from: one with records left; a pair only once its stage is played or picked. */
 /* A group the match does not wait for: a fighter's "maybe" one, and a stage pair's with a fighter (Fountain of Dreams' water
@@ -5065,6 +5758,12 @@ static void warm_groups_open(void) {
     DWORD k = GetModuleFileNameA(NULL, path, MAX_PATH);
     char *slash = k && k < MAX_PATH ? strrchr(path, DIR_SEP) : NULL;
     if (slash) { strcpy(slash + 1, "vulkan_pipelines.groups"); text = (char *)read_file(path, &size); }
+#ifdef __PROSPERO__
+    if (!text) {
+        snprintf(path, sizeof path, "/app0/media/vulkan_pipelines.groups");
+        text = (char *)read_file(path, &size);
+    }
+#endif
     if (!text) { snprintf(path, sizeof path, "media/vulkan_pipelines.groups"); text = (char *)read_file(path, &size); }
     const char *off = getenv("SSBU_VK_WARM_GROUPS");
     if (text && ((load_all() && !load_safe) || (off && *off == '0'))) { free(text); text = NULL; }   /* (all in the one group the first frame waits for) */
@@ -5289,6 +5988,11 @@ static void match_tick(void) {   /* (each frame's end, the drawing thread) */
 }
 
 static u64 private_bytes(void) {   /* (as gpu_d3d11.c's) */
+#ifdef __PROSPERO__
+    struct ps5_heap_stats heap = {0};
+    ps5_heap_stats(&heap);
+    return heap.in_use_bytes + gfx_stat_card_bytes;
+#else
 #ifndef _WIN32
     unsigned long long all = 0, resident = 0, shared = 0;
     FILE *f = fopen("/proc/self/statm", "r");
@@ -5300,6 +6004,7 @@ static u64 private_bytes(void) {   /* (as gpu_d3d11.c's) */
     if (!get) get = (BOOL (WINAPI *)(HANDLE, Counters *, DWORD))(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo");
     Counters c = {sizeof c};
     return get && get(GetCurrentProcess(), &c, sizeof c) ? c.private_usage : 0;
+#endif
 #endif
 }
 
@@ -5499,6 +6204,10 @@ static void prep_child_stop(void) { pid_t c = prep_child; if (c > 0) kill(-c, SI
 /* Runs the tool with its output read line by line (the progress above), until it ends. 1 when the cache is
  * complete afterwards. */
 static int prep_run(const char *root) {
+#ifdef __PROSPERO__
+    (void)root;
+    return 0;   /* (no tool, no processes there: prepare_begin) */
+#else
 #ifndef _WIN32
     char py[1300], tool[1300];
     snprintf(py, sizeof py, "%s/deps/venv/bin/python", root);   /* (the installer's own, with the packages the tool imports) */
@@ -5683,6 +6392,7 @@ static int prep_run(const char *root) {
     fprintf(stderr, "[vulkan] preparing shaders: the tool ended with code %lu: %s\n", (unsigned long)code,
             ready ? "the cache is ready" : "the cache is still incomplete (the next start goes on, what is done stays done)");
     return ready;
+#endif
 #endif
 }
 
@@ -6015,6 +6725,12 @@ static int prep_tries(int add) {
 
 /* Starts the preparation (once), unless it is off or the cache says it is done. */
 static void prepare_begin(void) {
+#ifdef __PROSPERO__
+    /* Cached SPIR-V is loaded by warm_load(). Missing programs are compiled by
+     * shader_job() in this process with the linked glslang compiler. */
+    InterlockedExchange(&prep_state, 2);
+    return;
+#endif
     if (prep_state || InterlockedCompareExchange(&prep_state, 1, 0) != 0) return;   /* (already running or done) */
     const char *set = getenv("SSBU_PREPARE_SHADERS");
     int force = set && *set && atoi(set) != 0, off = set && *set && !atoi(set), pass = pass_wanted();
@@ -6076,9 +6792,17 @@ static void warm_load(WarmShader *w) {
             else {
                 VkPipelineCache cache = pc_make_begin(MAKE_WARM);
                 making_begin(MAKING_WARM_COMPUTE, 0, w->k.hash, 0);   /* (for a crash report) */
+#ifdef __PROSPERO__
+                VkResult result = vkCreateComputePipelines(device, cache, 1, &cpi, NULL, &w->compute);
+                made = result == VK_SUCCESS;
+#else
                 made = vkCreateComputePipelines(device, cache, 1, &cpi, NULL, &w->compute) == VK_SUCCESS;
+#endif
                 making_end();
                 pc_make_end(made);
+#ifdef __PROSPERO__
+                if (!made) pipeline_result(result, w->k.hash);
+#endif
             }
             if (!made) { vkDestroyShaderModule(device, module, NULL); w->compute = VK_NULL_HANDLE; }
         }
@@ -6658,6 +7382,12 @@ static LONG warm_next(u32 *group) {
     if (warm_parked == 2 && !warm_urgent) return -1;   /* (none at all while the games agree on a match) */
     if ((i = warm_take(&warm_groups[WG_BOOT])) >= 0) { *group = WG_BOOT; return i; }
     int fight = !warm_urgent && (fight_now() || warm_parked);   /* (parked: a match loads, or is on) */
+#ifdef __PROSPERO__
+    if (!fight && !warm_urgent && ps5_history_group && (i = warm_take(&warm_groups[ps5_history_group])) >= 0) {
+        *group = ps5_history_group;
+        return i;
+    }
+#endif
     for (int maybe = 0; maybe < 2 - fight; maybe++) {   /* (the groups a match wants, the newest first; its "maybe" ones after common) */
         if (maybe && (i = warm_take(&warm_groups[WG_COMMON])) >= 0) { *group = WG_COMMON; return i; }
         for (;;) {
@@ -7118,9 +7848,13 @@ static int game_started(void) {
 #endif
 }
 static int vk_warm_only(void) {
+#ifdef __PROSPERO__
+    return 0;
+#else
     static int v = -1;
     if (v < 0) { const char *e = getenv("SSBU_VK_WARM_ONLY"); v = e && *e == '1'; }
     return v;
+#endif
 }
 static void vk_warm_only_run(void) {
     u64 t0 = GetTickCount64();
@@ -7600,6 +8334,12 @@ void vk_match_wait(void) {
     if (InterlockedExchange(&match_net, 0)) InterlockedExchange(&match_refused, 0);   /* (agreed) */
     match_begin("it is set up");
     InterlockedCompareExchange(&warm_parked, 1, 2);   /* (its own are made now) */
+#ifdef __PROSPERO__
+    {   /* (the stage load's one budget, the warm list's and the first draws': ps5_finish_stage_load ends it) */
+        const char *set = getenv("SSBU_SHADER_MATCH_WAIT");
+        ps5_begin_stage_load(set && *set ? atof(set) : 30);
+    }
+#endif
     match_pipelines_wait();
     match_begin("its loading begins");   /* (match_tick's minute from here) */
     if (warm_give_back) { InterlockedExchange(&evict_asked, 1); InterlockedExchange(&evict_pending, 1); }
@@ -7693,6 +8433,9 @@ static void warm_start(void) {
     warm_groups_open();
     if (!warm_ngroups) { warm_shader_slots = 0; return; }
     infos_open();
+#ifdef __PROSPERO__
+    ps5_prioritize_stage_picks();
+#endif
     warm_z24 = depth_format(0x14);
     if (warm_z24 != VK_FORMAT_D24_UNORM_S8_UINT) fprintf(stderr, "[vulkan] warm start: the list's D24S8 depth made as this card's D32S8\n");
     MEMORYSTATUSEX m = {sizeof m};
@@ -7791,6 +8534,64 @@ static u32 draw_tsc[2][4];
  * take a dozen: timing every draw cost more than some of the parts), the times scaled up. */
 #define TIMING_EVERY 32
 static int vk_timing;
+#ifdef __PROSPERO__
+/* Texture headers, samplers and handles are read repeatedly within the same
+ * guest command submission. Store only the descriptor bytes. Image selection,
+ * render-target aliasing and texture invalidation still run for every draw. */
+typedef struct {
+    u64 va, guest, batch, seq;
+    u32 size, words[8];
+} Ps5Descriptor;
+static Ps5Descriptor ps5_descriptors[2048];
+static int ps5_descriptors_on = 1, ps5_descriptors_trial, ps5_descriptors_failed;
+static u64 ps5_desc_hits, ps5_desc_reads, ps5_desc_checks;
+#define PS5_TEXTURE_TIMING_EVERY 512
+static u64 ps5_texture_ns[3];
+static int ps5_texture_profile_active;
+
+static void read_draw_descriptor(u64 va, u32 size, void *dst) {
+    if (!ps5_descriptors_on || ps5_descriptors_failed || !memo_on() || size > sizeof ps5_descriptors[0].words ||
+        va >= (1ull << 40) || (va & 0xfff) + size > 0x1000) {
+        read_gpu(va, size, dst);
+        return;
+    }
+    u64 guest = gpu_va_to_guest(va);
+    if (!guest || gone_in(P(void, guest), size)) {
+        read_gpu(va, size, dst);
+        return;
+    }
+    /* Use the range-write log shared with the renderer's constant-buffer
+     * cache. The guest address check also detects a changed GPU mapping. */
+    u32 slot = (u32)(((va >> 2) * 0x9e3779b97f4a7c15ull) >> 53);
+    Ps5Descriptor *d = &ps5_descriptors[slot];
+    if (d->size == size && d->va == va && d->guest == guest && d->batch == gpu_stat_batches &&
+        unwritten_since(d->seq, guest, size)) {
+        d->seq = write_seq;
+        ps5_desc_hits++;
+        if (memo_on() == 2 || (ps5_descriptors_trial && (ps5_desc_hits & 127) == 1)) {
+            ps5_desc_checks++;
+            read_gpu(va, size, dst);
+            if (memcmp(dst, d->words, size)) {
+                ps5_descriptors_failed = 1;
+                fprintf(stderr, "[ps5-perf] Changed descriptor detected during validation; using direct reads\n");
+            }
+        } else memcpy(dst, d->words, size);
+        return;
+    }
+    ps5_desc_reads++;
+    d->size = 0;
+    if (!guest_read(dst, P(void, guest), size)) {
+        read_gpu(va, size, dst);
+        return;
+    }
+    memcpy(d->words, dst, size);
+    d->va = va;
+    d->guest = guest;
+    d->batch = gpu_stat_batches;
+    d->seq = write_seq;
+    d->size = size;
+}
+#endif
 void motion_draw(u64 vs, u64 ps, u64 data, u32 count, u64 target);   /* (gpu_motion.c: display.ini's motion) */
 void motion_dispatch(u64 program);
 int motion_active(void);
@@ -7842,14 +8643,35 @@ static void stage_resources(const u32 *regs, const CbBinding cb[STAGES][18], int
     u32 tex_cb = regs[M_BINDLESS_TEXTURE] & 0x1F;
     u64 tic_pool = (u64)regs[M_TEX_HEADER_POOL] << 32 | regs[M_TEX_HEADER_POOL + 1];
     u64 tsc_pool = (u64)regs[M_TEX_SAMPLER_POOL] << 32 | regs[M_TEX_SAMPLER_POOL + 1];
+#ifdef __PROSPERO__
+    /* The draw counter has already advanced. Sample whole draws, on both
+     * settings, so collecting the breakdown costs only a few clocks per frame. */
+    int texture_timing = vk_timing && ps5_texture_profile_active && ((vk_stat_draws - 1) & (PS5_TEXTURE_TIMING_EVERY - 1)) == 0;
+    u64 tex_time = texture_timing && s->info.ntex ? rt_clock_ns() : 0;
+#endif
     for (u32 k = 0; k < s->info.ntex && k < 32; k++) {
         u32 handle = 0, tic[8], tsc[8] = {0};
+#ifdef __PROSPERO__   /* (the descriptors kept for a submission: read_draw_descriptor) */
+        if (tex_cb < 18 && cb[mstage][tex_cb].address) read_draw_descriptor(cb[mstage][tex_cb].address + s->info.tex[k].handle_offset, 4, &handle);
+#else
         if (tex_cb < 18 && cb[mstage][tex_cb].address) read_gpu(cb[mstage][tex_cb].address + s->info.tex[k].handle_offset, 4, &handle);
+#endif
         u32 tic_index = handle & 0xFFFFF, tsc_index = regs[M_SAMPLER_BINDING] & 1 ? tic_index : (handle >> 20) & 0xFFF;
+#ifdef __PROSPERO__
+        read_draw_descriptor(tic_pool + tic_index * 32ull, 32, tic);
+        if (k < 16 || gpu_time_ms > 0) read_draw_descriptor(tsc_pool + tsc_index * 32ull, 32, tsc);
+#else
         read_gpu(tic_pool + tic_index * 32ull, 32, tic);
         if (k < 16 || gpu_time_ms > 0) read_gpu(tsc_pool + tsc_index * 32ull, 32, tsc);
+#endif
+#ifdef __PROSPERO__
+        if (texture_timing) { u64 now = rt_clock_ns(); ps5_texture_ns[0] += now - tex_time; tex_time = now; }
+#endif
         float scale;
         b->tex[k] = texture_of(tic, s->info.tex[k].type, &scale, &b->sampled[k]);
+#ifdef __PROSPERO__
+        if (texture_timing) { u64 now = rt_clock_ns(); ps5_texture_ns[1] += now - tex_time; tex_time = now; }
+#endif
         if (gpu_time_ms > 0 && k < 4) { draw_tex[stage == SHADER_PIXEL][k] = b->sampled[k] ? NULL : got_texture; draw_tsc[stage == SHADER_PIXEL][k] = tsc[0] ^ tsc[1] << 3; }
         /* (Direct3D 11 binds 16 samplers: the rest are its default one) */
         b->smp[k] = k < 16 ? get_sampler(tsc) : s->info.tex[k].shadow ? default_compare : default_sampler;
@@ -7866,6 +8688,9 @@ static void stage_resources(const u32 *regs, const CbBinding cb[STAGES][18], int
             if (tic_decode(tic, &td) && rt565_read_swaps(z->format, td.format)) params->swz[stage][k] = swz_swap_rb(params->swz[stage][k]);
         }
         if (scale != 1.0f) params->swz[stage][k] |= (u32)(scale * 4096.0f + 0.5f) << 16;
+#ifdef __PROSPERO__
+        if (texture_timing) { u64 now = rt_clock_ns(); ps5_texture_ns[2] += now - tex_time; tex_time = now; }
+#endif
     }
     if (vk_timing) vk_ns_res[2] += (rt_clock_ns() - t0) * TIMING_EVERY;
 }
@@ -8142,7 +8967,13 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
 static void vk_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     u64 t0 = rt_clock_ns();
     vk_draw_(regs, cb, indexed);
+#ifdef __PROSPERO__
+    u64 elapsed = rt_clock_ns() - t0;
+    InterlockedAdd64((volatile LONG64 *)&vk_ns_draw, (LONG64)elapsed);
+    ps5_command_draw_time(elapsed);
+#else
     InterlockedAdd64((volatile LONG64 *)&vk_ns_draw, (LONG64)(rt_clock_ns() - t0));
+#endif
 }
 static volatile DWORD draw_thread;   /* (the thread drawing: its run time in the status lines) */
 /* An effect (the blending only effects have) drawn into an sRGB picture without depth: seen at three moments of 17 online
@@ -8201,6 +9032,9 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
                   ? find_shader(ps_g, SHADER_PIXEL, vs->info.outputs, cb[STAGE_FRAGMENT], 1) : NULL;
     VShader *ps = pa_e && pa_e->state == 1 ? pa_e : ps_e && ps_e->state == 1 ? ps_e : NULL;
     if (!vs || vs->state != 1 || (ps_g && !ps) || topo < 0) {
+#ifdef __PROSPERO__
+        if (topo >= 0 && ((vs && !vs->state) || (ps_e && !ps_e->state))) ps5_stage_missing();
+#endif
         if (topo < 0) vk_stat_skip_topology++; else vk_stat_skip_shader++;
         leave();
         return;
@@ -8523,6 +9357,21 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
         int whole = ig != 0;
         u8 *dst = arena(bytes, 4, &ibuf, &ioff);
         if (!dst) { vk_stat_skip_other++; leave(); return; }
+#ifdef __PROSPERO__   /* (kept for reuse only when it was read whole: none of it gone) */
+        if (isz == 1) {
+            static u8 tmp8[1 << 16];
+            for (u32 done = 0; done < n;) {
+                u32 k = n - done > sizeof tmp8 ? (u32)sizeof tmp8 : n - done;
+                if (!read_mapped_gpu(va + done, k, tmp8, ig ? ig + done : 0)) whole = 0;
+                for (u32 i = 0; i < k; i++) ((u16 *)dst)[done + i] = tmp8[i];
+                done += k;
+            }
+        } else whole = read_mapped_gpu(va, n * isz, dst, ig);
+        if (whole) {
+            ix[slot_i].va = va; ix[slot_i].g = ig; ix[slot_i].bytes = bytes; ix[slot_i].isz = isz; ix[slot_i].serial = frames[frame_at].serial;
+            ix[slot_i].batch = gpu_stat_batches; ix[slot_i].wseq = write_seq; ix[slot_i].gen = writes_over(ig, raw); ix[slot_i].buf = ibuf; ix[slot_i].off = ioff;
+        }
+#else
         if (whole) {
             ix[slot_i].va = va; ix[slot_i].g = ig; ix[slot_i].bytes = bytes; ix[slot_i].isz = isz; ix[slot_i].serial = frames[frame_at].serial;
             ix[slot_i].batch = gpu_stat_batches; ix[slot_i].wseq = write_seq; ix[slot_i].gen = writes_over(ig, raw); ix[slot_i].buf = ibuf; ix[slot_i].off = ioff;
@@ -8536,6 +9385,7 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
                 done += k;
             }
         } else read_gpu(va, n * isz, dst);
+#endif
         vk_stat_upload_bytes += bytes;
     indices_done:;
     }
@@ -8651,6 +9501,16 @@ static void vk_draw_(const u32 *regs, const CbBinding cb[STAGES][18], int indexe
         }
         vkCmdDrawIndexed(c, regs[M_DRAW_INDEX_COUNT], 1, 0, vs->glslang ? 0 : (int32_t)regs[M_GLOBAL_BASE_VERTEX], 0);
     } else vkCmdDraw(c, regs[M_VERTEX_ARRAY_COUNT], 1, vs->glslang ? 0 : regs[M_VERTEX_ARRAY_START], 0);
+#ifdef __PROSPERO__
+    /* A clear, an old swap image or a small HUD draw is not a new scene.
+     * Match the exact image that receives the composited colour pass. */
+    if ((samples_surface & 1) && ps && ncolor && rts[0] && (key.blend[0][7] & 7) == 7 &&
+        !key.blend[0][0] && !scissor.offset.x && !scissor.offset.y &&
+        scissor.extent.width >= rts[0]->hw && scissor.extent.height >= rts[0]->hh &&
+        vx <= 0 && vy <= 0 && vx + vw >= rts[0]->hw && vy + vh >= rts[0]->hh &&
+        (indexed ? regs[M_DRAW_INDEX_COUNT] : regs[M_VERTEX_ARRAY_COUNT]) >= 3)
+        rts[0]->composite_id = ps5_picture_id;
+#endif
     if (gpu_time_ms > 0) {
         int n = snprintf(gpu_desc, GPU_DESC, "%s rendering %ux%u, %u colour (%d %ux%u) depth %d; blend %u/%u/%u depth test %u write %u;",
                          began ? "new" : "open", area_w, area_h, ncolor, ncolor && rts[0] ? (int)rts[0]->storage : -1,
@@ -8707,7 +9567,12 @@ static void vk_guest_unmapped(u64 addr, u64 size) {
     for (u32 i = 0; i < KEPT_SETS * KEPT_WAYS; i++)
         if (kept[i].buf && kept[i].guest < addr + size && addr < kept[i].guest + kept[i].size) kept_drop(&kept[i]);
     for (u32 i = 0; i < ntextures; i++)
+#ifdef __PROSPERO__   /* (one of pages apart is made again too: which of its pages went is not known by guest address) */
+        if (textures[i].image && (!textures[i].contiguous ||
+            (textures[i].guest < addr + size && addr < textures[i].guest + textures[i].size))) textures[i].stale = 1;
+#else
         if (textures[i].image && textures[i].guest < addr + size && addr < textures[i].guest + textures[i].size) textures[i].stale = 1, textures[i].sample_hash = ~0ull;
+#endif
     note_wrote(0, 0);
     leave();
 }
@@ -8716,6 +9581,10 @@ static void vk_gpu_unmapped(u64 va, u64 size) {
     tex_gen++;
     note_wrote(0, 0);   /* (what was uploaded by GPU address may have moved: nothing taken again unlooked) */
     residents_unmapped(va, va + size, 0);
+#ifdef __PROSPERO__
+    for (u32 i = 0; i < ntextures; i++)
+        if (textures[i].image && textures[i].va < va + size && va < textures[i].va + textures[i].size) textures[i].stale = 1;
+#endif
     for (u32 i = 0; i < KEPT_SETS * KEPT_WAYS; i++)
         if (kept[i].buf && kept[i].va < va + size && va < kept[i].va + kept[i].size) kept_drop(&kept[i]);
     note_wrote(0, 0);
@@ -8763,7 +9632,13 @@ static void vk_dispatch_(const u32 *regs, const u32 *q);
 static void vk_dispatch(const u32 *regs, const u32 *q) {
     u64 t0 = rt_clock_ns();
     vk_dispatch_(regs, q);
+#ifdef __PROSPERO__
+    u64 elapsed = rt_clock_ns() - t0;
+    InterlockedAdd64((volatile LONG64 *)&vk_ns_dispatch, (LONG64)elapsed);
+    ps5_command_dispatch_time(elapsed);
+#else
     InterlockedAdd64((volatile LONG64 *)&vk_ns_dispatch, (LONG64)(rt_clock_ns() - t0));
+#endif
 }
 static void vk_dispatch_(const u32 *regs, const u32 *q) {
     enter();
@@ -8936,7 +9811,9 @@ static u32 nclear_pipes;
 static u64 vk_stat_masked_clears;
 
 static VkShaderModule small_module(const char *hlsl, const char *target, int stage) {
+#ifndef __PROSPERO__
     ID3DBlob *code = NULL, *errors = NULL;
+#endif
     VkShaderModule m = VK_NULL_HANDLE;
     if (use_glslang()) {   /* (glslang: from the HLSL itself) */
         SpirvCode spv;
@@ -8948,6 +9825,7 @@ static VkShaderModule small_module(const char *hlsl, const char *target, int sta
         } else fprintf(stderr, "[vulkan] a %s program of the back end's own: glslang failed: %.500s\n", target, err);
         return m;
     }
+#ifndef __PROSPERO__   /* (the PS5: glslang only) */
     if (SUCCEEDED(D3DCompile(hlsl, strlen(hlsl), "clear", NULL, NULL, "main", target, 0, 0, &code, &errors)) && code) {
         SpirvCode spv;
         char err[300];
@@ -8959,6 +9837,7 @@ static VkShaderModule small_module(const char *hlsl, const char *target, int sta
     }
     if (code) ID3D10Blob_Release(code);
     if (errors) ID3D10Blob_Release(errors);
+#endif
     return m;
 }
 
@@ -9267,6 +10146,9 @@ static u64 vk_stat_downscaled;
  * chain image), 0 when it cannot be made (then the plain blit). */
 static int compose(VkCommandBuffer c, Surface *src, int show_overlay, const char *detail) {
     if (!compose_ready(c) || !win_picture(c)) return 0;
+#ifdef __PROSPERO__
+    int result = COMPOSE_BACKGROUND;   /* (COMPOSE_GAME once the game's picture is in it) */
+#endif
     VkClearColorValue black = {{0, 0, 0, 1}}, grey = {{0.1f, 0.1f, 0.12f, 1}};
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(c, win_image, VK_IMAGE_LAYOUT_GENERAL, src ? &black : &grey, 1, &range);
@@ -9285,6 +10167,9 @@ static int compose(VkCommandBuffer c, Surface *src, int show_overlay, const char
             memcpy(k, kk, sizeof kk);
             uint32_t offs[2] = {0, (uint32_t)poff};
             win_pass(c, win_srgb, down_pipe, VK_NULL_HANDLE, set, offs, (float)fx, (float)fy, (float)fw, (float)fh, 3);
+#ifdef __PROSPERO__
+            result = COMPOSE_GAME;
+#endif
             vk_stat_downscaled++;
         } else if (features_of(src->storage) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) {   /* as big as its place or smaller: bilinear */
             VkImageBlit b;
@@ -9295,6 +10180,9 @@ static int compose(VkCommandBuffer c, Surface *src, int show_overlay, const char
             b.dstOffsets[0] = (VkOffset3D){(int32_t)fx, (int32_t)fy, 0};
             b.dstOffsets[1] = (VkOffset3D){(int32_t)(fx + fw), (int32_t)(fy + fh), 1};
             vkCmdBlitImage(c, src->image, VK_IMAGE_LAYOUT_GENERAL, win_image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_LINEAR);
+#ifdef __PROSPERO__
+            result = COMPOSE_GAME;
+#endif
             sync_all(c);
         }
     }
@@ -9332,7 +10220,11 @@ static int compose(VkCommandBuffer c, Surface *src, int show_overlay, const char
                 img_pass(c, pbuf, offs, iv + iunder, in - iunder, (float)fx, (float)fy, (float)fw, (float)fh);
         }
     }
+#ifdef __PROSPERO__
+    return result;
+#else
     return 1;
+#endif
 }
 
 /* The overlay's details (F2), twice a second: this renderer's counters. */
@@ -9349,19 +10241,31 @@ static const char *vk_detail(int details) {
                  "renderer %.1f ms/frame  uploads %.1f MB/frame\n"
                  "draws %llu/frame  compute %llu/frame  GPU waits %llu  skipped %.0f/s\n"
                  "shaders %llu  pipelines %llu  textures %u  surfaces %u\n"
+#ifdef __PROSPERO__   /* (no keyboard: no keys named) */
+                 "GPU-resident buffers %u  depth sampling %s",
+#else
                  "GPU-resident buffers %u  depth sampling %s\n"
                  "Esc settings  F1 overlay  F2 details  F3 screenshot",
+#endif
                  card, (vk_ns_draw + vk_ns_dispatch + vk_ns_present - last_draw_ns) / 1e6 / frames,
                  (vk_stat_upload_bytes - last_upload) / 1048576.0 / frames, (vk_stat_drawn - last_drawn) / frames,
                  (vk_stat_dispatched - last_dispatched) / frames, vk_stat_flushes - last_waits, (skipped - last_skipped) / secs,
                  vk_stat_shaders, vk_stat_pipelines, ntextures, nsurfaces, nresidents, depth_sampling != 0 ? "on" : "off");
         char net[512];
         net_status(net, sizeof net);
+#ifdef __PROSPERO__
+        snprintf(hint, sizeof hint, "%s%s%s", depth_sampling == 0 ? "  depth sampling OFF" : "", net[0] ? "\n" : "", net);
+#else
         snprintf(hint, sizeof hint, "F2 details  Esc settings%s%s%s", depth_sampling == 0 ? "  depth sampling OFF" : "", net[0] ? "\n" : "", net);
+#endif
         if (net[0]) { size_t l = strlen(detail); snprintf(detail + l, sizeof detail - l, "\n%s", net); }
         char pads[256];
         pad_describe(pads, sizeof pads);
+#ifdef __PROSPERO__
+        { size_t l = strlen(detail); snprintf(detail + l, sizeof detail - l, "\npads: %s", pads[0] ? pads : "none connected"); }
+#else
         { size_t l = strlen(detail); snprintf(detail + l, sizeof detail - l, "\npads: %s", pads[0] ? pads : "none (keyboard only)"); }
+#endif
         last_ns = now; last_presented = gfx_stat_presented; last_drawn = vk_stat_drawn; last_dispatched = vk_stat_dispatched;
         last_upload = vk_stat_upload_bytes; last_skipped = skipped; last_draw_ns = vk_ns_draw + vk_ns_dispatch + vk_ns_present; last_waits = vk_stat_flushes;
     }
@@ -9438,7 +10342,9 @@ static void vk_report_compiles(void (*line)(const char *text)) {
                  making[i].sum, (unsigned long long)making[i].vs, (unsigned long long)making[i].ps, (now - making[i].since) / 1000.0);
         line(text);
     }
+#ifndef __PROSPERO__   /* (no gpu_vk_landing.c there) */
     vk_landing_report(line);   /* (the landings past their stacks, and where a read past a top was: gpu_vk_landing.c) */
+#endif
 }
 
 /* ---- a lost device: what the driver says of it ----------------------------------------------------------------
@@ -9556,6 +10462,129 @@ static void lost_report(const char *doing) {
     fflush(stderr);
 }
 
+#ifdef __PROSPERO__
+/* The status thread asks for a snapshot. The next present copies the existing
+ * draw counters under the renderer lock. Formatting and file I/O stay on the
+ * status thread. A delayed present still carries its own timestamp. */
+typedef struct {
+    u64 stamp, frames, draws, dispatches;
+    u64 draw_ns, launch_ns, wait_ns, phase[8], resources[3];
+    u64 shader_skips, pipeline_skips, compute_skips;
+    u64 desc_hits, desc_reads, desc_checks;
+    int desc_enabled, desc_failed;
+    u64 tex_parts[3], sample_fast, sample_direct, sample_checked;
+    int sample_batched, sample_failed;
+    int write_block_on;
+    u64 write_block_hits;
+} Ps5RendererSample;
+enum { SAMPLE_IDLE, SAMPLE_REQUESTED, SAMPLE_READY };
+static unsigned ps5_sample_state;
+static Ps5RendererSample ps5_sample;
+
+static void ps5_vk_profile_capture(void) {
+    if (__atomic_load_n(&ps5_sample_state, __ATOMIC_ACQUIRE) != SAMPLE_REQUESTED) return;
+    ps5_texture_profile_active = 1;
+    ps5_sample.stamp = rt_now_ns();
+    ps5_sample.frames = gfx_stat_presented;
+    ps5_sample.draws = vk_stat_drawn;
+    ps5_sample.dispatches = vk_stat_dispatched;
+    ps5_sample.draw_ns = __atomic_load_n(&vk_ns_draw, __ATOMIC_RELAXED);
+    ps5_sample.launch_ns = __atomic_load_n(&vk_ns_dispatch, __ATOMIC_RELAXED);
+    ps5_sample.wait_ns = vk_ns_wait;
+    memcpy(ps5_sample.phase, vk_ns_phase, sizeof ps5_sample.phase);
+    memcpy(ps5_sample.resources, vk_ns_res, sizeof ps5_sample.resources);
+    ps5_sample.shader_skips = vk_stat_skip_shader;
+    ps5_sample.pipeline_skips = vk_stat_skip_pipeline;
+    ps5_sample.compute_skips = vk_stat_skip_compute;
+    ps5_sample.desc_hits = ps5_desc_hits;
+    ps5_sample.desc_reads = ps5_desc_reads;
+    ps5_sample.desc_checks = ps5_desc_checks;
+    ps5_sample.desc_enabled = ps5_descriptors_on;
+    ps5_sample.desc_failed = ps5_descriptors_failed;
+    memcpy(ps5_sample.tex_parts, ps5_texture_ns, sizeof ps5_texture_ns);
+    ps5_sample.sample_fast = ps5_sample_fast;
+    ps5_sample.sample_direct = ps5_sample_direct;
+    ps5_sample.sample_checked = ps5_sample_checked;
+    ps5_sample.sample_batched = ps5_sample_batched;
+    ps5_sample.sample_failed = ps5_sample_failed;
+    ps5_sample.write_block_on = ps5_check_write_block;
+    ps5_sample.write_block_hits = ps5_write_block_hits;
+    if (ps5_compare_write_blocks()) {
+        static unsigned interval;
+        ps5_write_block_trial = 1;
+        ps5_check_write_block = (++interval / 2) % 2 == 0;
+    }
+    if (ps5_compare_descriptor_cache()) {
+        /* Two reporting intervals per setting, during the same running match. */
+        static unsigned interval;
+        ps5_descriptors_trial = 1;
+        ps5_descriptors_on = (++interval / 2) % 2 == 0;
+    }
+    if (ps5_compare_texture_samples()) {
+        static unsigned interval;
+        ps5_sample_trial = 1;
+        ps5_sample_batched = (++interval / 2) % 2 == 0;
+    }
+    __atomic_store_n(&ps5_sample_state, SAMPLE_READY, __ATOMIC_RELEASE);
+}
+
+/* Read counters only. A hung renderer must not block the status thread. */
+void ps5_vk_diagnostics(char *out, unsigned capacity) {
+    snprintf(out, capacity, "shaders=%llu failed=%llu, pipelines=%llu failed=%llu, textures=%llu, device MiB=%llu",
+             (unsigned long long)__atomic_load_n(&vk_stat_shaders, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&vk_stat_shader_failures, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&vk_stat_pipelines, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&vk_stat_pipeline_failures, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&vk_stat_textures, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&gfx_stat_card_bytes, __ATOMIC_RELAXED) >> 20);
+}
+
+void ps5_vk_profile_report(void) {
+    static Ps5RendererSample previous;
+    unsigned state = __atomic_load_n(&ps5_sample_state, __ATOMIC_ACQUIRE);
+    if (state == SAMPLE_REQUESTED) return;
+    if (state == SAMPLE_IDLE) {
+        __atomic_store_n(&ps5_sample_state, SAMPLE_REQUESTED, __ATOMIC_RELEASE);
+        return;
+    }
+    Ps5RendererSample now = ps5_sample;
+    __atomic_store_n(&ps5_sample_state, SAMPLE_REQUESTED, __ATOMIC_RELEASE);
+    if (previous.frames && now.frames > previous.frames) {
+        double frames = (double)(now.frames - previous.frames), scale = 1e-6 / frames;
+        double phase[8], resources[3];
+        for (unsigned i = 0; i < 8; i++) phase[i] = (now.phase[i] - previous.phase[i]) * scale;
+        for (unsigned i = 0; i < 3; i++) resources[i] = (now.resources[i] - previous.resources[i]) * scale;
+        fprintf(stderr, "[ps5-perf] Vulkan at %.3f s, %.0f presents: %.1f draws and %.1f dispatches/present; "
+                "ms/present draw %.2f compute %.2f fence wait %.2f; sampled draw parts: shaders %.2f targets %.2f "
+                "state %.2f streams %.2f resources %.2f indices %.2f sets %.2f record %.2f "
+                "(constants %.2f storage %.2f textures %.2f); skipped shader %llu pipeline %llu compute %llu; "
+                "descriptor cache enabled %d hits %llu misses %llu verified %llu mismatch %d\n",
+                now.stamp / 1e9, frames, (now.draws - previous.draws) / frames,
+                (now.dispatches - previous.dispatches) / frames, (now.draw_ns - previous.draw_ns) * scale,
+                (now.launch_ns - previous.launch_ns) * scale, (now.wait_ns - previous.wait_ns) * scale,
+                phase[0], phase[1], phase[2], phase[3], phase[4], phase[5], phase[6], phase[7],
+                resources[0], resources[1], resources[2], (unsigned long long)(now.shader_skips - previous.shader_skips),
+                (unsigned long long)(now.pipeline_skips - previous.pipeline_skips),
+                (unsigned long long)(now.compute_skips - previous.compute_skips), !!now.desc_enabled,
+                (unsigned long long)(now.desc_hits - previous.desc_hits), (unsigned long long)(now.desc_reads - previous.desc_reads),
+                (unsigned long long)(now.desc_checks - previous.desc_checks), now.desc_failed);
+        double tex_scale = scale * PS5_TEXTURE_TIMING_EVERY;
+        fprintf(stderr, "[ps5-perf] Textures at %.3f s, %.0f presents: sampled ms/present descriptors %.2f image lookup %.2f "
+                "samplers and swizzle %.2f; batched reads %s fast %llu direct %llu verified %llu mismatch %d\n",
+                now.stamp / 1e9, frames, (now.tex_parts[0] - previous.tex_parts[0]) * tex_scale,
+                (now.tex_parts[1] - previous.tex_parts[1]) * tex_scale, (now.tex_parts[2] - previous.tex_parts[2]) * tex_scale,
+                now.sample_batched ? "on" : "off", (unsigned long long)(now.sample_fast - previous.sample_fast),
+                (unsigned long long)(now.sample_direct - previous.sample_direct), (unsigned long long)(now.sample_checked - previous.sample_checked),
+                now.sample_failed);
+        if (ps5_compare_write_blocks())
+            fprintf(stderr, "[ps5-perf] Write block check at %.3f s, %.0f presents: %s, %llu exact log scans avoided\n",
+                    now.stamp / 1e9, frames, now.write_block_on ? "on" : "off",
+                    (unsigned long long)(now.write_block_hits - previous.write_block_hits));
+    }
+    previous = now;
+}
+#endif
+
 static void vk_status_lines(void) {
     /* the drawing thread's own run time (preemption left out: a steadier measure than the times above on a busy
      * computer) per draw since the last status */
@@ -9602,10 +10631,12 @@ static void vk_status_lines(void) {
                 gfx_stat_tex_remade, (unsigned long long)vk_stat_chunks_back);
     }
     present_spacing_report();
+#ifndef __PROSPERO__
     {
         char said[300];
         if (vk_landing_status(said, sizeof said)) fputs(said, stderr);   /* (a landing past a stack top grew: SSBU_VK_STACK_LANDING) */
     }
+#endif
     fprintf(stderr, "[status] vulkan launches' parts (s): program %.2f, constant buffers %.2f, storage buffers %.2f, set %.2f, recording %.2f, "
                     "learning's read-back %.2f; compute inputs taken again %llu (%llu MB)\n",
             vk_ns_launch[0] / 1e9, vk_ns_launch[1] / 1e9, vk_ns_launch[2] / 1e9, vk_ns_launch[3] / 1e9, vk_ns_launch[4] / 1e9, vk_ns_launch[5] / 1e9,
@@ -9786,6 +10817,17 @@ static void clean_idle_tick(void);   /* (below) */
 #endif
 static void pipeline_cache_tick(void) {
     static u64 saved, last;
+#ifdef __PROSPERO__
+    static int holding_cache, saw_fight;
+    {
+        int fight = game_fight_on();
+        /* Set this before releasing the stage timer. A cache backlog can take
+         * hundreds of ms to store just as the first battle frames arrive. */
+        if (holding_cache != !!fight) { holding_cache = !!fight; ps5_hold_fight_cache(holding_cache); }
+        u64 deadline = __atomic_load_n(&ps5_stage_deadline, __ATOMIC_ACQUIRE);
+        if (deadline && (fight || rt_clock_ns() >= deadline)) ps5_finish_stage_load();
+    }
+#endif
     pipeline_cache_drop_tick();
 #ifdef __linux__
     clean_idle_tick();
@@ -9793,12 +10835,20 @@ static void pipeline_cache_tick(void) {
     if (pc_state) return;   /* (SSBU_VK_CACHE_DROP: dropped, or on its way back) */
     static Job job = {NULL, save_job};
     u64 made = vk_stat_pipelines + (u64)vk_stat_warm_pipelines, now = rt_now_ns();   /* (the warm threads' too: a lost cache file made again) */
+#ifdef __PROSPERO__
+    if (fight_now()) saw_fight = 1;
+    else if (!saw_fight && pipeline_cache_kept) return;   /* (once a cache exists: saved after a fight, not as a match is being chosen) */
+    else if (made == saved) saw_fight = 0;   /* (that fight made nothing new) */
+#endif
     if (match_no_save()) return;   /* (once the match is over) */
     if (save_again && !saving && now - last >= SAVE_AGAIN_MS * 1000000ull) { InterlockedExchange(&save_again, 0); saved = ~0ull; last = 0; }
     if (made == saved || now - last < 60000000000ull || saving) return;   /* (a minute apart: the file is 100 MB and more) */
     if (pc_lost || fight_now() || !nmakers) return;   /* (after the fight; with no maker thread the job would run here, on the renderer) */
     saved = made;
     last = now;
+#ifdef __PROSPERO__
+    saw_fight = 0;
+#endif
     InterlockedExchange(&saving, 1);
     job_add(&job);
 }
@@ -10194,6 +11244,9 @@ static void vk_closing(void) {
     static volatile LONG stood = -1;   /* (read once, before warm_stopped lets the threads and the gate go on; a second close finds the first's) */
     InterlockedCompareExchange(&stood, gate_still, -1);
     trial_closed();   /* (first: a save may be cut off) */
+#ifdef __PROSPERO__
+    ps5_shader_writes_drain(750);
+#endif
     /* (Closed while it warms: the threads make no more, and the marker goes - a close is not a warm start that died.) */
     if (warm_running) { InterlockedExchange(&warm_stopped, 1); DeleteFileA(warm_marker); }
     if (!stood) at_driver_over();   /* (closed because the loading stood still: the next start is told at what) */
@@ -10598,12 +11651,14 @@ void vk_window_closed(void) {   /* (linux/window.c) */
     trial_closed();
     if (gfx_backend.closing == vk_closing) gfx_closing();   /* (as gpu_window.c's WM_CLOSE: the pipelines saved, and no warm start that seems to have died) */
 }
+#ifndef __PROSPERO__
 static void exit_now(int code, void *unused) {
     (void)unused;
     prep_child_stop();
     fflush(NULL);
     _exit(code);
 }
+#endif
 #endif
 static const GfxBackend *start_backend(char *why, size_t size, int automatic);
 
@@ -10644,12 +11699,16 @@ const GfxBackend *vk_backend_start(char *why, size_t size, int automatic) {
 }
 
 static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
+#ifndef __PROSPERO__
     nv_cache_vulkan_setup(cache_dir());   /* (NVIDIA's driver cache in the game's folder: before the driver loads, gpu_nvcache.c) */
+#endif
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)vk_loader(why, size);
     if (!gipa) return NULL;
     InitializeCriticalSection(&lock);
+#ifndef __PROSPERO__   /* (no window: the display plane, below) */
     window = (HWND)gfx_window_open();
     if (!window) { snprintf(why, size, "the game's window could not be made"); return NULL; }
+#endif
 #ifdef _WIN32
     /* (as Direct3D's start does, gpu_d3d11.c WARM_GAME: Prepare Shaders (tools/shader_aot.py) pauses its compile while a
      * game holds this. The Vulkan start never made it, so with Vulkan drawing - the default - the compile went on at
@@ -10663,6 +11722,8 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
     if (!vkCreateInstance_) { snprintf(why, size, "the Vulkan loader lacks vkCreateInstance"); return NULL; }
 #ifdef _WIN32
     const char *iext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+#elif defined(__PROSPERO__)
+    const char *iext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME};
 #else
     const char *iext[2] = {VK_KHR_SURFACE_EXTENSION_NAME, NULL};
     if (!rt_vulkan_surface_ext(&iext[1])) { snprintf(why, size, "SDL names no Vulkan surface extension"); return NULL; }
@@ -10680,7 +11741,7 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
         snprintf(why, size, "no Vulkan surface on the game's window");
         return start_undo();
     }
-#else
+#elif !defined(__PROSPERO__)   /* (the PS5's display plane: once the card is chosen) */
     if (!rt_vulkan_surface((void *)instance, &vk_surface)) { snprintf(why, size, "no Vulkan surface on the game's window"); return start_undo(); }
 #endif
 
@@ -10699,6 +11760,13 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
     physical = devs[named >= 0 ? named : best];
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
+#ifdef __PROSPERO__
+    r = ps5_display_surface(gipa, instance, physical, (VkExtent2D){1920, 1080}, 60000, &vk_surface, &display_extent);
+    if (r != VK_SUCCESS) {
+        snprintf(why, size, "cannot open the PS5 display plane (%d)", (int)r);
+        return start_undo();
+    }
+#endif
     snprintf(card, sizeof card, "%s", props.deviceName);
     /* (auto: Vulkan on AMD's, NVIDIA's and Intel's cards - gpu_backend.c asked Direct3D 11's choice of card first; this is Vulkan's;
      * SSBU_VK_AUTO_VENDOR=<hex PCI vendor> names another, to test auto elsewhere) */
@@ -10983,8 +12051,13 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
             have_mailbox ? " mailbox" : "");
     rt_crash_module_hook = warm_crash_note;   /* (a driver crash: the warm start's marker, or lost_note outside it) */
 #ifndef _WIN32
+#ifndef __PROSPERO__   /* (no on_exit there) */
     static int registered;   /* (as gpu_d3d11.c's exit_now: no destructors under the driver's running threads) */
     if (!registered++) on_exit(exit_now, NULL);
+#endif
+#endif
+#ifdef __PROSPERO__
+    ps5_shader_writer_start(write_file);
 #endif
     makers_start();
     warm_start();

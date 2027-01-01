@@ -10,6 +10,14 @@
 
 #include "gpu_backend.h"
 #include "present.h"
+#ifdef __PROSPERO__
+#include <windows.h>
+#include "ps5/services.h"
+#include "ps5/romfs.h"
+void watchdog_pause(int);
+int gfx_present_again(void);
+int net_room_members(u32 *, int);
+#endif
 
 void present_frame(const u8 *graphic_buffer, u32 size) {
     const u32 *w = (const u32 *)graphic_buffer;
@@ -19,6 +27,44 @@ void present_frame(const u8 *graphic_buffer, u32 size) {
         return;
     }
     u32 handle = w[32], offset = w[33];
+#ifdef __PROSPERO__
+    if (!handle || handle >= NVMAP_MAX || !gpu_maps[handle].addr) {
+        static int reported;
+        if (!reported) {
+            reported = 1;
+            fprintf(stderr, "[present] game queued a %ux%u display buffer with unmapped handle %u\n", w[26], w[27], handle);
+        }
+        return;
+    }
+#else
     if (!handle || handle >= NVMAP_MAX || !gpu_maps[handle].addr) return;
+#endif
+#ifdef __PROSPERO__
+    static int first_mapped = 1;
+    if (first_mapped) {
+        first_mapped = 0;
+        fprintf(stderr, "[present] sending first mapped game buffer (%ux%u) to the renderer\n", w[26], w[27]);
+        ps5_note("First game display buffer submitted to renderer");
+    }
+#endif
     gfx_present(gpu_maps[handle].addr + offset, w[26], w[27]);
+#ifdef __PROSPERO__
+    /* Settings runs on the presenter. Keep the current buffer until the local
+     * dialog closes. The game cannot start an attract fight while browsing.
+     * gfx_present_again draws the overlay directly, outside this queue. The
+     * shop applet owns its separate guest-side pump. Never hold a net match. */
+    if (ps5_settings_mod()) {
+        u32 peer;
+        if (!net_room_members(&peer, 1)) {
+            watchdog_pause(1);
+            unsigned repeats = 0;
+            while (ps5_settings_mod() && gfx_present_again()) {
+                ++repeats;
+                Sleep(16);
+            }
+            watchdog_pause(0);
+            fprintf(stderr, "[mods] Settings dialog drew %u frames\n", repeats);
+        }
+    }
+#endif
 }

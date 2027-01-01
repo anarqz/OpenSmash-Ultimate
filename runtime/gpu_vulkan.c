@@ -40,9 +40,20 @@ void *vk_loader(char *why, size_t size) {
 #endif
 #include <vulkan/vulkan.h>
 #ifndef _WIN32
+#ifndef __PROSPERO__   /* (the PS5's loader is linked in) */
 #include <dlfcn.h>
 #endif
+#endif
 
+#ifdef __PROSPERO__
+#include "ps5/display_surface.h"
+/* On PS5 the application's RADV build provides the Vulkan entry points. */
+extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
+static PFN_vkGetInstanceProcAddr load_loader(char *why, size_t size) {
+    (void)why; (void)size;
+    return vk_icdGetInstanceProcAddr;
+}
+#else
 #ifdef _WIN32
 #define LOADER_NAME "vulkan-1.dll"
 #else
@@ -74,6 +85,7 @@ static PFN_vkGetInstanceProcAddr load_loader(char *why, size_t size) {
     if (!get_instance_proc) snprintf(why, size, "%s", failed);
     return get_instance_proc;
 }
+#endif
 
 void *vk_loader(char *why, size_t size) { return (void *)load_loader(why, size); }
 
@@ -96,6 +108,32 @@ typedef struct Vk {
     PFN_vkCreateWin32SurfaceKHR CreateWin32SurfaceKHR;
 #endif
 } Vk;
+
+#if defined(__PROSPERO__) && defined(SSBU_STATIC_GLSLANG)
+#include "gpu_spirv.h"
+static int check_pixel_shader(Vk *vk, VkDevice device, char *why, size_t size) {
+    PFN_vkCreateShaderModule create = (PFN_vkCreateShaderModule)vk->GetDeviceProcAddr(device, "vkCreateShaderModule");
+    PFN_vkDestroyShaderModule destroy = (PFN_vkDestroyShaderModule)vk->GetDeviceProcAddr(device, "vkDestroyShaderModule");
+    if (!create || !destroy) {
+        snprintf(why, size, "Vulkan shader module functions unavailable");
+        return 0;
+    }
+    const char *source = "Texture2D<float4> t : register(t64); SamplerState s : register(s0);"
+                         "float4 main(float2 uv : TEXCOORD0) : SV_Target { return t.Sample(s, uv); }";
+    SpirvCode code = {0};
+    if (!spirv_from_hlsl(source, 1, &code, why, size)) return 0;
+    VkShaderModuleCreateInfo info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, code.size, code.code};
+    VkShaderModule module;
+    VkResult r = create(device, &info, NULL, &module);
+    spirv_free(&code);
+    if (r != VK_SUCCESS) {
+        snprintf(why, size, "Vulkan could not create the compiled pixel shader module (%d)", (int)r);
+        return 0;
+    }
+    destroy(device, module, NULL);
+    return 1;
+}
+#endif
 
 static int has_extension(const VkExtensionProperties *list, uint32_t n, const char *name) {
     for (uint32_t i = 0; i < n; i++) if (!strcmp(list[i].extensionName, name)) return 1;
@@ -199,6 +237,12 @@ int vk_probe(void *window, char *what, size_t size) {
 #ifdef _WIN32
     surfaces = has_extension(iext, next, VK_KHR_SURFACE_EXTENSION_NAME) && has_extension(iext, next, VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
     if (surfaces) { want_ext[nwant++] = VK_KHR_SURFACE_EXTENSION_NAME; want_ext[nwant++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME; }
+#elif defined(__PROSPERO__)
+    surfaces = has_extension(iext, next, VK_KHR_SURFACE_EXTENSION_NAME) && has_extension(iext, next, VK_KHR_DISPLAY_EXTENSION_NAME);
+    if (surfaces) {
+        want_ext[nwant++] = VK_KHR_SURFACE_EXTENSION_NAME;
+        want_ext[nwant++] = VK_KHR_DISPLAY_EXTENSION_NAME;
+    }
 #endif
     free(iext);
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "OpenSmash", 1, "OpenSmash runtime", 1, VK_API_VERSION_1_1};
@@ -246,6 +290,7 @@ int vk_probe(void *window, char *what, size_t size) {
         }
     }
 #endif
+#ifndef __PROSPERO__
     if (window && surface == VK_NULL_HANDLE) {
         snprintf(what, size, "this Vulkan driver cannot draw into a window (no %s)",
 #ifdef _WIN32
@@ -256,6 +301,7 @@ int vk_probe(void *window, char *what, size_t size) {
         );
         goto done;
     }
+#endif
 
     /* The cards: logged, and one chosen as display.ini's gpu says (auto: the fastest kind) */
     uint32_t ndev = 0;
@@ -263,7 +309,11 @@ int vk_probe(void *window, char *what, size_t size) {
     devs = calloc(ndev, sizeof *devs);
     if (!devs) { snprintf(what, size, "out of memory"); goto done; }
     vk.EnumeratePhysicalDevices(inst, &ndev, devs);
+#ifdef __PROSPERO__
+    const char *want = NULL;  /* the built-in PS5 GPU */
+#else
     const char *want = display_gpu();
+#endif
     int any = !want || !*want || !_stricmp(want, "auto") || !_stricmp(want, "warp");
     int best = -1, named = -1, best_rank = -1;
     char list[1024] = "";
@@ -299,6 +349,19 @@ int vk_probe(void *window, char *what, size_t size) {
     snprintf(card, sizeof card, "%s (%s, Vulkan %u.%u.%u, driver %s)", props.deviceName, kind_name(props.deviceType), VK_API_VERSION_MAJOR(props.apiVersion),
              VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion), drv);
     if (props.apiVersion < VK_API_VERSION_1_1) { snprintf(what, size, "%s: the Vulkan renderer needs Vulkan 1.1 or newer", card); goto done; }
+
+#ifdef __PROSPERO__
+    VkExtent2D extent = {0};
+    if (!surfaces || !vk.DestroySurfaceKHR || !vk.GetPhysicalDeviceSurfaceSupportKHR) {
+        snprintf(what, size, "%s: missing Vulkan display surface support", card);
+        goto done;
+    }
+    vr = ps5_display_surface(gipa, inst, pd, (VkExtent2D){1920, 1080}, 60000, &surface, &extent);
+    if (vr != VK_SUCCESS) {
+        snprintf(what, size, "%s: PS5 display surface creation returned %d", card, (int)vr);
+        goto done;
+    }
+#endif
 
     /* A queue family that draws (and shows pictures in the window, when there is one) */
     uint32_t nfam = 0;
@@ -350,11 +413,30 @@ int vk_probe(void *window, char *what, size_t size) {
         device = VK_NULL_HANDLE;
         goto done;
     }
+#if defined(__PROSPERO__) && defined(SSBU_STATIC_GLSLANG)
+    int shader_ok = check_pixel_shader(&vk, device, what, size);
+#endif
+#if defined(__PROSPERO__) && defined(OPENSMASH_PRIVATE_STARTUP_CHECK)
+    extern void opensmash_check_guest_ranges(void);
+    opensmash_check_guest_ranges();
+#endif
     PFN_vkDestroyDevice destroy_device = (PFN_vkDestroyDevice)vk.GetDeviceProcAddr(device, "vkDestroyDevice");
     if (destroy_device) destroy_device(device, NULL);
     device = VK_NULL_HANDLE;
+#ifdef __PROSPERO__
+    const char *shader_result = "";
+#ifdef SSBU_STATIC_GLSLANG
+    if (!shader_ok) goto done;
+    shader_result = ", pixel shader module created";
+#endif
+    char surface_result[96];
+    snprintf(surface_result, sizeof surface_result, ", graphics queue can present to %ux%u PS5 surface", extent.width, extent.height);
+    snprintf(what, size, "%s: a device made%s%s%s%s", card, shader_result, surface_result,
+             lacks[0] ? "; it lacks " : "", lacks);
+#else
     snprintf(what, size, "%s: a device made%s%s%s", card, surface != VK_NULL_HANDLE ? ", it shows pictures in the game's window" : "",
              lacks[0] ? "; it lacks " : "", lacks);
+#endif
     ok = 1;
 
 done:

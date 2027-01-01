@@ -25,10 +25,24 @@ u32 gpu_syncpt_read(u32 id);                              /* atomic completed va
 
 u64 gpu_va_to_guest(u64 va);
 
+/* Each GPU page maps independently. Consecutive endpoints can hide a hole or
+ * a different allocation in the middle. Return the first guest byte only if
+ * the entire range can be accessed as a single span. */
+static inline u64 gpu_va_contiguous(u64 va, u64 size) {
+    const u64 limit = 1ull << 40;
+    if (!size || va >= limit || size > limit - va) return 0;
+    u64 first = gpu_va_to_guest(va);
+    if (!first || size - 1 > UINT64_MAX - first) return 0;
+    for (u64 off = 0x1000 - (va & 0xfff); off < size; off += 0x1000)
+        if (gpu_va_to_guest(va + off) != first + off) return 0;
+    return first;
+}
+
 /* Work submitted on a channel: `count` GPFIFO entries (each an address/length pair of a
  * command list in GPU virtual memory). Run on the GPU thread (gpu_queue.c), or in the ioctl
  * with the device lock held when there is none. */
 void gpu_submit(u32 channel, const u64 *entries, u32 count);
+void gpu_release_channels(void); /* After the last submission, before another game session. */
 
 /* The GPU thread (gpu_queue.c): submissions run in order on a thread of their own, and the
  * sync point of each reaches its fence when it has run. */
@@ -36,6 +50,9 @@ int gpu_threaded(void);                                   /* is there one (SSBU_
 void gpu_queue_submit(u32 channel, const u64 *entries, u32 count, u32 syncpoint, u32 fence);
 u64 gpu_queue_mark(void);                                 /* submissions queued so far */
 u64 gpu_queue_done_count(void);                           /* submissions run so far (SSBU_GPU_THREAD=0: ~0) */
+#ifdef __PROSPERO__
+void gpu_queue_wait_progress(u64 mark, u32 milliseconds);
+#endif
 i64 gpu_queue_done_qpc(u64 mark);                           /* QPC timestamp when submission `mark` finished (0 if not done / no thread) */
 void gpu_queue_wait(u64 mark);                            /* until that many have run */
 u64 gpu_queue_draws(u64 mark);                            /* (SSBU_SEQ) draw calls run once they had */

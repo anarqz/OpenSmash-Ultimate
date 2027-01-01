@@ -186,6 +186,30 @@ int spirv_from_hlsl(const char *hlsl, int stage, SpirvCode *out, char *err, size
     glslang_free(words);
     return 1;
 }
+#elif defined(SSBU_STATIC_GLSLANG)   /* (the PS5: the same translator linked in, tools/ps5/link_boot.py) */
+extern unsigned ssbu_glslang_version(void);
+extern int ssbu_hlsl_to_spirv(int, const char *, unsigned **, size_t *, char *, size_t);
+#define glslang_compile ssbu_hlsl_to_spirv
+#define glslang_free free
+int spirv_have_glslang(char *err, size_t err_size) {
+    if (err_size) err[0] = 0;
+    return 1;
+}
+unsigned spirv_glslang_version(void) { return ssbu_glslang_version(); }
+int spirv_from_hlsl(const char *hlsl, int stage, SpirvCode *out, char *err, size_t err_size) {
+    out->code = NULL;
+    out->size = 0;
+    unsigned *words = NULL;
+    size_t count = 0;
+    if (!glslang_compile(stage, hlsl, &words, &count, err, err_size) || !words || !count) {
+        if (words) glslang_free(words);
+        if (err_size && !*err) snprintf(err, err_size, "glslang made no SPIR-V");
+        return 0;
+    }
+    out->code = words;   /* (the same C runtime's memory: kept as it is) */
+    out->size = count * sizeof *words;
+    return 1;
+}
 #elif defined(SSBU_OWN_SPIRV)
 /* Linux: tools/glslang_shim.c's own translator (hlsl_spirv.h, which knows gpu_shader.c's dialect: all of the game's
  * 65,234 programs) is linked in, without glslang. A program it doesn't know - a mod's, say - goes the long way through

@@ -20,6 +20,9 @@
 #include "net_discord.h"
 #include "online.h"
 #include "input_seq.h"
+#ifdef __PROSPERO__
+#include "ps5/services.h"
+#endif
 
 #define R_UNAVAILABLE RESULT(124, 300)
 #define R_LDN_STATE   RESULT(203, 32)
@@ -47,8 +50,16 @@ HLE(_ZN2nn4nifm18IsNetworkAvailableEv) {
     if (net_log() > 2) fprintf(stderr, "[net] nifm: network available: %llu\n", c->x[0]);
 }
 HLE(_ZN2nn4nifm22IsNetworkRequestOnHoldEv) { c->x[0] = 0; }
-HLE(_ZN2nn4nifm20SubmitNetworkRequestEv) { (void)c; }
+HLE(_ZN2nn4nifm20SubmitNetworkRequestEv) {
+#ifdef __PROSPERO__
+    ps5_online_request();
+#endif
+    (void)c;
+}
 HLE(_ZN2nn4nifm27SubmitNetworkRequestAndWaitEv) {
+#ifdef __PROSPERO__
+    ps5_online_request();
+#endif
     /* (a request waits a little for the relay, as one waits for a connection - unless it has not
      * answered for a while: then the game is offline at once, not after a wait each time) */
     char why[8];   /* (nor once it has refused this game for its version or for want of a sign-in: waiting changes nothing) */

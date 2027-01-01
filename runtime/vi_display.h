@@ -13,8 +13,8 @@ static u32 native_window(u64 dst, u64 cap) {
     u32 total = 16 + sizeof w + 4;
     if (!dst || cap < total) return 0;
     u32 h[4] = {sizeof w, 16, 4, 16 + sizeof w};
-    memcpy(P(void, dst), h, 16);
-    memcpy(P(void, dst + 16), w, sizeof w);
+    memcpy(G2W(dst, 16), h, 16);
+    memcpy(G2W(dst + 16, sizeof w), w, sizeof w);
     st32(dst + 16 + sizeof w, 0);   /* object table: the binder is at data offset 0 */
     return total;
 }
@@ -52,8 +52,8 @@ static int vi_display_command(Ipc *ipc, void (*binder)(IpcObject *, Ipc *)) {
     case 1000: {   /* ListDisplays -> count; DisplayInfo { name[0x40]; bool; pad; u64 layers, width, height } */
         u64 size, b = ipc_out_buffer(ipc, 0, &size);
         if (b && size >= 0x60) {
-            memset(P(void, b), 0, 0x60);
-            memcpy(P(void, b), "Default", 8);
+            memset(G2W(b, 0x60), 0, 0x60);
+            memcpy(G2W(b, 8), "Default", 8);
             st8(b + 0x40, 1);
             st64(b + 0x48, 1); st64(b + 0x50, VI_WIDTH); st64(b + 0x58, VI_HEIGHT);
             ipc_wrote(ipc, 0, 0x60);

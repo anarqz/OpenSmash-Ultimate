@@ -29,6 +29,9 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#ifdef __PROSPERO__
+#include <sys/ioctl.h>
+#endif
 #include <unistd.h>
 typedef int SOCKET;
 #define INVALID_SOCKET (-1)
@@ -420,6 +423,40 @@ static int connect_within(SOCKET s, const struct sockaddr_in *at) {
     }
     nb = 0;
     return ok && ioctlsocket(s, FIONBIO, &nb) == 0;
+}
+#elif defined(__PROSPERO__)
+static int connect_within(SOCKET s, const struct sockaddr_in *at) {
+    /* This is a newly opened blocking socket owned by the connection worker. */
+    int nonblocking = 1;
+    if (ioctl(s, FIONBIO, &nonblocking) < 0) {
+        struct timeval limit = {CONNECT_MS / 1000, CONNECT_MS % 1000 * 1000};
+        if (setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) < 0) {
+            if (net_log()) fprintf(stderr, "[online] PS5 TCP timeout setup failed: %d\n", errno);
+            return 0;
+        }
+        if (connect(s, (const struct sockaddr *)at, sizeof *at) < 0) {
+            if (net_log()) fprintf(stderr, "[online] PS5 TCP connect failed: %d\n", errno);
+            return 0;
+        }
+        limit = (struct timeval){0, 0};
+        return setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) == 0;
+    }
+    if (connect(s, (const struct sockaddr *)at, sizeof *at) < 0) {
+        int err = errno;
+        if (err == EINPROGRESS || err == EWOULDBLOCK) {
+            struct pollfd p = {s, POLLOUT, 0};
+            socklen_t len = sizeof err;
+            int ready = poll(&p, 1, CONNECT_MS);
+            if (ready <= 0) err = ready == 0 ? ETIMEDOUT : errno;
+            else if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) < 0) err = errno;
+        }
+        if (err) {
+            if (net_log()) fprintf(stderr, "[online] PS5 TCP connect failed: %d\n", err);
+            return 0;
+        }
+    }
+    nonblocking = 0;
+    return ioctl(s, FIONBIO, &nonblocking) == 0;
 }
 #else
 static int connect_within(SOCKET s, const struct sockaddr_in *at) {

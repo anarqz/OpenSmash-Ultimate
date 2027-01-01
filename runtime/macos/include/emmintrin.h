@@ -2,6 +2,9 @@
  * and copies), in Arm's: the same results bit for bit. emmintrin.h, smmintrin.h, wmmintrin.h and
  * xmmintrin.h all come here on macOS. */
 #pragma once
+#ifdef __x86_64__   /* (an x86-64 build that takes runtime/macos/include for its other headers, the PS5's: the real ones) */
+#include_next <emmintrin.h>
+#else
 #include <arm_neon.h>
 
 typedef uint8x16_t __m128i;
@@ -40,3 +43,4 @@ static inline __m128i _mm_aesenc_si128(__m128i a, __m128i k) { return veorq_u8(v
 static inline void _mm_stream_si128(__m128i *p, __m128i v) { vst1q_u8((uint8_t *)p, v); }
 static inline void _mm_sfence(void) { __asm__ __volatile__("dmb ishst"); }
 static inline unsigned _mm_getcsr(void) { uint64_t v; __asm__("mrs %0, fpcr" : "=r"(v)); return (unsigned)v; }   /* (the control register for floating point) */
+#endif

@@ -425,6 +425,11 @@ void settings_restart(void) {
     posix_spawnattr_destroy(&attr);
     fprintf(stderr, "[settings] could not start the game again (error %d)\n", err);
 }
+#elif defined(__PROSPERO__)
+void settings_restart(void) {
+    void menu_toast(const char *);
+    menu_toast("Close SmashStation Ultimate and reopen it from PS5 Home to apply changes.");
+}
 #else
 void settings_restart(void) {
     if (online_files)

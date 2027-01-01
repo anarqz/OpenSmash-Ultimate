@@ -40,8 +40,13 @@
  * when it is open and not cold. A write to a cold one is first offered to rt_cold_fault, which
  * makes the page read-write again or leaves it: then the write is a fault. */
 #include <errno.h>
+#ifdef __PROSPERO__
+#include <ps5platform/kernel.h>
+#include <ps5platform/shm.h>
+#else
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
@@ -88,10 +93,20 @@ static int prot_of(DWORD protect) {
 
 /* Fresh, inaccessible pages over [at, at + n) (host pages): what decommitted memory becomes. */
 static int fresh(u64 at, u64 n) {
+#ifdef __PROSPERO__
+    return ps5_vrange_decommit((void *)(uintptr_t)at, n) == 0;
+#else
     return mmap((void *)(uintptr_t)at, n, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, TAG, 0) != MAP_FAILED;
+#endif
 }
 
 /* ---- the guest's window ------------------------------------------------------------------- */
+#ifdef __PROSPERO__
+/* The PS5 title reserves each guest region separately. Its SDK backs the
+ * pages requested by the game with direct memory. */
+static int inside_window(u64 lo, u64 hi) { (void)lo; (void)hi; return 0; }
+static int reserve_exact(u64 at, u64 bytes) { return ps5_vrange_reserve_at((void *)(uintptr_t)at, bytes) == 0; }
+#else
 static int window_ready;
 
 static kern_return_t reserve_fixed(u64 at, u64 size, vm_prot_t max) {
@@ -129,6 +144,9 @@ int rt_marks_map(u64 at, u64 size) {
     return mprotect((void *)(uintptr_t)at, size, PROT_READ | PROT_WRITE) == 0;
 }
 
+static int reserve_exact(u64 at, u64 bytes) { return reserve_fixed(at, bytes, VM_PROT_ALL) == KERN_SUCCESS; }
+#endif
+
 /* ---- the write watch's state -------------------------------------------------------------- */
 /* Watched areas, read by the fault handler without the reservations' lock: an entry is filled
  * before nareas counts it, and only ever emptied (size 0), under ww_busy. Bits: committed and
@@ -141,11 +159,25 @@ int (*rt_cold_fault)(void *address);   /* (hle_rb_state.c) a write to a cold pag
 int rt_query_exact;                    /* (kernel.c, SSBU_RB) VirtualQuery tells a watched area's pages as they were committed, not as the watch protects them */
 /* The lock over the areas' bits and protection, a spin lock: the fault handler takes it, which
  * may interrupt anything (no mutex, no allocation). Nothing holding it writes watched memory. */
+#ifdef __PROSPERO__
+#include "../ps5/watch_bitmap.h"
+#ifdef SSU_TEST_FIGHT_PROFILE
+/* Lock-free counters only. The fault path cannot allocate or enter TLS. */
+extern uint64_t ps5_watch_faults, ps5_watch_contended;
+#endif
+#endif
 static volatile int ww_busy;
 
 static void ww_lock(void) {
     for (unsigned spins = 0; __atomic_exchange_n(&ww_busy, 1, __ATOMIC_ACQUIRE); spins++) {
+#ifdef __PROSPERO__
+#ifdef SSU_TEST_FIGHT_PROFILE
+        if (!spins) __atomic_fetch_add(&ps5_watch_contended, 1, __ATOMIC_RELAXED);
+#endif
+        if (spins < 64) __asm__ __volatile__("pause");
+#else
         if (spins < 64) __asm__ __volatile__("isb");
+#endif
         else sched_yield();
     }
 }
@@ -180,7 +212,14 @@ static int ww_open(WatchArea *w, u64 h) {
 /* Read-only again: the host pages [h0, h1) that are open and hold committed memory. (ww_busy held) */
 static void ww_arm(WatchArea *w, u64 h0, u64 h1) {
     for (u64 h = h0; h < h1;) {
+#ifdef __PROSPERO__
+        if (!bit(w->open, h)) {
+            h = ps5_next_page(w->open, h + 1, h1);
+            if (h == h1) break;
+        }
+#else
         if (!bit(w->open, h)) { h++; continue; }
+#endif
         u64 e = h;
         while (e < h1 && bit(w->open, e)) clear_bit(w->open, e++);
         mprotect((void *)(uintptr_t)(w->base + h * HPAGE), (e - h) * HPAGE, PROT_READ);
@@ -217,6 +256,9 @@ int rt_ww_fault(void *address) {
     WatchArea *w = area_of(a, a + 1);
     if (!w) return 0;
     int handled = 0, saved = errno;   /* (the interrupted code's) */
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    __atomic_fetch_add(&ps5_watch_faults, 1, __ATOMIC_RELAXED);
+#endif
     if (bit(w->cold, (a - w->base) / HPAGE)) {
         handled = rt_cold_fault && rt_cold_fault(address);
         errno = saved;
@@ -262,6 +304,13 @@ int rt_ww_storable(const void *p, size_t n) {
             at += HPAGE;
             continue;
         }
+#ifdef __PROSPERO__
+        void *start, *end;
+        uint32_t prot;
+        if (sceKernelQueryMemoryProtection((void *)(uintptr_t)at, &start, &end, &prot) != 0 ||
+            (uintptr_t)start > at || (uintptr_t)end <= at || !(prot & PROT_WRITE)) return 0;
+        at = (uintptr_t)end;
+#else
         mach_vm_address_t a = at;
         mach_vm_size_t size = 0;
         vm_region_basic_info_data_64_t vi;
@@ -271,6 +320,7 @@ int rt_ww_storable(const void *p, size_t n) {
             !(vi.protection & VM_PROT_WRITE))
             return 0;
         at = round_up(a + size, HPAGE);
+#endif
     }
     return 1;
 }
@@ -286,8 +336,15 @@ UINT GetWriteWatch(DWORD flags, PVOID base, SIZE_T size, PVOID *addresses, ULONG
     ww_lock();
     if (flags & WRITE_WATCH_FLAG_RESET) ww_arm(w, (lo - w->base) / HPAGE, (round_up(hi, HPAGE) - w->base) / HPAGE);
     for (u64 i = (lo - w->base) / GPAGE, end = (hi - w->base) / GPAGE; i < end && n < cap; i++) {
+#ifdef __PROSPERO__
+        if (!bit(w->dirty, i)) {
+            i = ps5_next_page(w->dirty, i + 1, end);
+            if (i == end) break;
+        }
+#else
         if (!(w->dirty[i >> 3] >> (i & 7))) { i |= 7; continue; }   /* (a byte at a time where nothing is) */
         if (!bit(w->dirty, i)) continue;
+#endif
         addresses[n++] = (void *)(uintptr_t)(w->base + i * GPAGE);
         if (flags & WRITE_WATCH_FLAG_RESET) clear_bit(w->dirty, i);
     }
@@ -329,23 +386,46 @@ static int overlaps(u64 lo, u64 hi) {
 }
 
 static WatchArea *watch_register(u64 base, u64 size, u8 *committed) {
+    u8 *dirty = calloc(1, size / GPAGE / 8 + 1);
+    u8 *open = calloc(1, size / HPAGE / 8 + 1);
+    u8 *cold = calloc(1, size / HPAGE / 8 + 1);
+    if (!dirty || !open || !cold) { free(dirty); free(open); free(cold); return NULL; }
     WatchArea *w = NULL;
     ww_lock();
     for (int i = 0; i < nareas && !w; i++) if (!areas[i].size) w = &areas[i];   /* (one released before) */
     if (!w && nareas < AREAS) w = &areas[nareas];
     if (w) {
         w->committed = committed;
-        w->dirty = calloc(1, size / GPAGE / 8 + 1);
-        w->open = calloc(1, size / HPAGE / 8 + 1);
-        w->cold = calloc(1, size / HPAGE / 8 + 1);
+        w->dirty = dirty;
+        w->open = open;
+        w->cold = cold;
         w->base = base;
         __atomic_store_n(&w->size, size, __ATOMIC_RELEASE);
         if (w == &areas[nareas]) __atomic_store_n(&nareas, nareas + 1, __ATOMIC_RELEASE);
     }
     ww_unlock();
-    if (!w) fprintf(stderr, "[mem] too many write-watched areas\n");
+    if (!w) { free(dirty); free(open); free(cold); fprintf(stderr, "[mem] too many write-watched areas\n"); }
     return w;
 }
+
+#ifdef __PROSPERO__
+/* The tracking bits still describe the old mappings throughout this pass.
+ * Touch only new pages so a recommit cannot disarm an existing write watch. */
+static int back_watch_pages(WatchArea *w, u64 first, u64 last) {
+    for (u64 h = first; h < last;) {
+        if (committed_in(w, h)) { h++; continue; }
+        u64 end = h + 1;
+        while (end < last && !committed_in(w, end)) end++;
+        if (ps5_vrange_commit((void *)(uintptr_t)(w->base + h * HPAGE), (end - h) * HPAGE, PS5_SHM_READ)) {
+            for (u64 i = first; i < h; i++)
+                if (!committed_in(w, i)) fresh(w->base + i * HPAGE, HPAGE);
+            return 0;
+        }
+        h = end;
+    }
+    return 1;
+}
+#endif
 
 /* Commit the guest pages [lo, hi) of r. (mem_lock held) */
 static int commit_range(Reservation *r, u64 lo, u64 hi, int prot) {
@@ -353,16 +433,23 @@ static int commit_range(Reservation *r, u64 lo, u64 hi, int prot) {
     u64 g0 = (lo - r->base) / GPAGE, g1 = (hi - r->base) / GPAGE;
     WatchArea *w = r->watch;
     if (!w) {
+#ifdef __PROSPERO__
+        if (ps5_vrange_commit((void *)(uintptr_t)h0, h1 - h0, prot)) return 0;
+#else
         if (mprotect((void *)(uintptr_t)h0, h1 - h0, prot)) return 0;
+#endif
         set_bits(r->committed, g0, g1, 1);
         return 1;
     }
     /* newly committed pages start unwritten, so their host pages read-only; pages committed
      * before keep their state (a host page all of whose pages were written stays as it is) */
+    u64 first = (h0 - w->base) / HPAGE, last = (h1 - w->base) / HPAGE;
     ww_lock();
+#ifdef __PROSPERO__
+    if (!back_watch_pages(w, first, last)) { ww_unlock(); return 0; }
+#endif
     for (u64 g = g0; g < g1; g++)
         if (!bit(w->committed, g)) { set_bit(w->committed, g); clear_bit(w->dirty, g); }
-    u64 first = (h0 - w->base) / HPAGE, last = (h1 - w->base) / HPAGE;
     for (u64 h = first; h < last;) {
         if (!clean_in(w, h)) { h++; continue; }
         u64 e = h + 1;
@@ -379,6 +466,11 @@ static int commit_range(Reservation *r, u64 lo, u64 hi, int prot) {
  * read-only, so its neighbours are not written as far as the watch knows, and a store to one
  * meanwhile faults as before (and waits on the lock). 0 if there is no second mapping to be had. */
 static int zero_aside(u64 at, u64 lo, u64 hi) {
+#ifdef __PROSPERO__
+    /* Use the caller's ordinary write-watch path for a partial host page. */
+    (void)at; (void)lo; (void)hi;
+    return 0;
+#else
     mach_vm_address_t alias = 0;
     vm_prot_t cur, max;
     if (mach_vm_remap(mach_task_self(), &alias, HPAGE, 0, VM_FLAGS_ANYWHERE, mach_task_self(), at, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
@@ -387,6 +479,7 @@ static int zero_aside(u64 at, u64 lo, u64 hi) {
     if (ok) memset((void *)(uintptr_t)(alias + (lo - at)), 0, hi - lo);
     mach_vm_deallocate(mach_task_self(), alias, HPAGE);
     return ok;
+#endif
 }
 
 /* Decommit the guest pages [lo, hi) of r: host pages left with nothing committed become fresh
@@ -450,6 +543,12 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect) {
     }
     u64 lo = round_down(a, HPAGE), hi = round_up(a + size, HPAGE), bytes = hi - lo;
     int own = 1, commit_all = (type & MEM_COMMIT) && !address && !(type & MEM_WRITE_WATCH);
+#ifdef __PROSPERO__
+    commit_all = 0;
+    if (address && (lo & 0xffff)) { SetLastError(ERROR_INVALID_ADDRESS); return NULL; }
+    bytes = round_up(bytes, 0x10000);
+    hi = lo + bytes;
+#endif
     pthread_mutex_lock(&mem_lock);
     if (nreservations == RESERVATIONS) {
         pthread_mutex_unlock(&mem_lock);
@@ -458,23 +557,30 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect) {
         return NULL;
     }
     if (!address) {   /* anywhere: an ordinary mapping */
+#ifdef __PROSPERO__
+        void *p;
+        if (ps5_vrange_reserve(bytes, NULL, 0x10000, &p) != 0) p = MAP_FAILED;
+#else
         void *p = mmap(NULL, bytes, commit_all ? prot_of(protect) : PROT_NONE, MAP_PRIVATE | MAP_ANON, TAG, 0);
+#endif
         if (p == MAP_FAILED) { pthread_mutex_unlock(&mem_lock); SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         lo = (u64)(uintptr_t)p;
         hi = lo + bytes;
     } else if (inside_window(lo, hi)) {
         if (overlaps(lo, hi)) { pthread_mutex_unlock(&mem_lock); SetLastError(ERROR_INVALID_ADDRESS); return NULL; }
         own = 0;
-    } else if (reserve_fixed(lo, bytes, VM_PROT_ALL) != KERN_SUCCESS) {   /* (fails where anything is mapped) */
+    } else if (!reserve_exact(lo, bytes)) {   /* (fails where anything is mapped) */
         pthread_mutex_unlock(&mem_lock);
         SetLastError(ERROR_INVALID_ADDRESS);
         return NULL;
     }
     Reservation *r = &reservations[nreservations++];
     *r = (Reservation){lo, bytes, own, NULL, calloc(1, bytes / GPAGE / 8 + 1)};
-    if (type & MEM_WRITE_WATCH) r->watch = watch_register(lo, bytes, r->committed);
-    if (commit_all) set_bits(r->committed, 0, bytes / GPAGE, 1);
-    else if ((type & MEM_COMMIT) && !commit_range(r, address ? round_down(a, GPAGE) : lo, address ? round_up(a + size, GPAGE) : hi, prot_of(protect))) {
+    if (r->committed && (type & MEM_WRITE_WATCH)) r->watch = watch_register(lo, bytes, r->committed);
+    int ready = r->committed && (!(type & MEM_WRITE_WATCH) || r->watch);
+    if (ready && commit_all) set_bits(r->committed, 0, bytes / GPAGE, 1);
+    else if (ready && (type & MEM_COMMIT)) ready = commit_range(r, address ? round_down(a, GPAGE) : lo, address ? round_up(a + size, GPAGE) : hi, prot_of(protect));
+    if (!ready) {
         pthread_mutex_unlock(&mem_lock);
         VirtualFree((void *)(uintptr_t)lo, 0, MEM_RELEASE);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -500,7 +606,11 @@ BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD type) {
                 free(w->open);
                 free(w->cold);
             }
+#ifdef __PROSPERO__
+            if (r->own) ps5_vrange_release((void *)(uintptr_t)r->base, r->size);
+#else
             if (r->own) munmap((void *)(uintptr_t)r->base, r->size);
+#endif
             else fresh(r->base, r->size);   /* (back to the window: never unmapped, or the system could take it) */
             free(r->committed);
             *r = reservations[--nreservations];
@@ -571,6 +681,16 @@ static SIZE_T query_watched(const WatchArea *w, u64 a, MEMORY_BASIC_INFORMATION 
 SIZE_T VirtualQuery(LPCVOID address, MEMORY_BASIC_INFORMATION *info, SIZE_T length) {
     if (length < sizeof *info) return 0;
     u64 a = round_down((u64)(uintptr_t)address, HPAGE);
+#ifdef __PROSPERO__
+    void *start, *end;
+    uint32_t prot;
+    memset(info, 0, sizeof *info);
+    if (sceKernelQueryMemoryProtection((void *)(uintptr_t)a, &start, &end, &prot) != 0 ||
+        (uintptr_t)start > a || (uintptr_t)end <= a) return 0;
+    info->BaseAddress = info->AllocationBase = start;
+    info->RegionSize = (uintptr_t)end - (uintptr_t)start;
+    int r = !!(prot & PROT_READ), w = !!(prot & PROT_WRITE);
+#else
     mach_vm_address_t at = a;
     mach_vm_size_t size = 0;
     vm_region_basic_info_data_64_t vi;
@@ -593,6 +713,7 @@ SIZE_T VirtualQuery(LPCVOID address, MEMORY_BASIC_INFORMATION *info, SIZE_T leng
     info->BaseAddress = info->AllocationBase = (void *)(uintptr_t)at;
     info->RegionSize = size;
     int r = (vi.protection & VM_PROT_READ) != 0, w = (vi.protection & VM_PROT_WRITE) != 0;
+#endif
     info->State = r || w ? MEM_COMMIT : MEM_RESERVE;
     info->Protect = w ? PAGE_READWRITE : r ? PAGE_READONLY : PAGE_NOACCESS;
     info->AllocationProtect = PAGE_READWRITE;

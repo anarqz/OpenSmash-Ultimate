@@ -94,6 +94,7 @@ typedef int SOCKET;
 #define closesocket close
 #endif
 #include <ctype.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,6 +107,13 @@ typedef int SOCKET;
 #include "net.h"
 #include "net_maxping.h"
 #include "net_ping.h"   /* (NetPingHist, net_ping_own and net_ping_theirs: the pings shown are each one's own part) */
+#include "ps5/net_mods.h"
+#if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
+#include "mod_switch.h"
+#endif
+#ifdef __PROSPERO__
+#include "ps5/services.h"
+#endif
 #include "room_code.h"
 #include "settings.h"
 #include "sim_version.h"
@@ -264,6 +272,27 @@ static u64 process_age_ms(void) { return rt_now_ns() / 1000000; }
  * (OpenSmash 0.5.0) Epic Online Services are gone: "eos" (online_server.txt, SSBU_NET_RELAY, an older game's Discord
  * join secret) means the official lobby too. */
 static const char *public_lobby(void) { return net_region_lobby(); }
+/* (SmashMP) HDR's queue codes are OpenSmash's regions' (hdr1 NA, hdr2 EU, hdr3 SA); a lobby the launcher names
+ * (an override: SSBU_OFFICIAL_LOBBY, as Infinity's) is one for everyone, so every HDR player meets on one code there,
+ * "hdr" - the PC's (official_code_from_file) and the PS5's (ssu_hdr_code) alike. Any other code stays as it is. */
+static const char *hdr_queue_code(const char *code) {
+    char named[256];
+    int hdr_queue = !_strnicmp(code, "hdr", 3) && code[3] >= '1' && code[3] <= '9' && !code[4];
+    return hdr_queue && net_region_override(named, sizeof named) ? "hdr" : code;
+}
+#if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
+/* (PS5) HDR mode's queue, as tools/hdr_queue.py writes it on a PC: the region's code on an official lobby, "hdr" on a
+ * lobby the launcher names; none on a server of the player's own. */
+static const char *ssu_hdr_code(const char *lobby) {
+    const char *hdr = getenv("SSU_HDR_MODE");
+    if (!hdr || strcmp(hdr, "1")) return NULL;
+    int region = net_region_of_lobby(lobby);
+    char other[256];
+    if (region < 0 && !(net_region_override(other, sizeof other) && !_stricmp(lobby, other))) return NULL;
+    const char *id = region < 0 ? "" : NET_REGIONS[region].id;
+    return hdr_queue_code(!strcmp(id, "na-east") ? "hdr1" : !strcmp(id, "sa") ? "hdr3" : "hdr2");
+}
+#endif
 #define PUBLIC_LOBBY public_lobby()
 static int means_public_lobby(const char *host) {
     char other[256];   /* (an override's server; read, not decided: nothing is measured for a server of the player's own) */
@@ -286,6 +315,9 @@ static char ticket[320];
 static u64 ticket_read_at;
 static u64 now_ms(void);
 static void ticket_refresh(void) {
+#ifdef __PROSPERO__
+    if (!ps5_authenticated()) return; /* never consume a previous launch's ticket */
+#endif
     const char *t = getenv("SSBU_ONLINE_TICKET"), *f = getenv("SSBU_ONLINE_TICKET_FILE");
     if (t && *t) snprintf(ticket, sizeof ticket, "%s", t);
     else if (f && *f && (!ticket_read_at || now_ms() - ticket_read_at >= 5000)) {
@@ -362,11 +394,7 @@ static void official_code_from_file(void) {
     char line[256], host[256] = "", code[NAME_LEN + 1] = "";
     if (!settings_line_read(config_path(CONFIG_ONLINE_SERVER), line, sizeof line)) return;
     if (sscanf(line, "%255s %32s", host, code) == 2 && means_public_lobby(host)) {
-        /* HDR's queue codes are OpenSmash's regions' (hdr1 NA, hdr2 EU, hdr3 SA); a lobby the launcher names is one for
-         * everyone, so every HDR player meets on one code there */
-        char named[256];
-        int hdr_queue = !_strnicmp(code, "hdr", 3) && code[3] >= '1' && code[3] <= '9' && !code[4];
-        snprintf(room, sizeof room, "%s", hdr_queue && net_region_override(named, sizeof named) ? "hdr" : code);
+        snprintf(room, sizeof room, "%s", hdr_queue_code(code));
         room_named = 1;
     }
 }
@@ -497,6 +525,17 @@ static BOOL CALLBACK configure_once(PINIT_ONCE once, void *param, void **ctx) {
     if (net_private_play()) name_from_file();
     else if (!hosting && relay_text[0] && _stricmp(relay_text, "lan")) discord_join_at_start();
     lan_mode = !hosting && !_stricmp(relay_text, "lan");
+#if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
+    /* Match tools/hdr_queue.py after Auto has picked the actual region.
+     * Never replace the player's private room, custom server or LAN choice. */
+    if (!hosting && !lan_mode && !room_named && !private_target() && !getenv("SSU_HDR_NO_QUEUE")) {
+        const char *code = ssu_hdr_code(relay_text);
+        if (code) {
+            snprintf(room, sizeof room, "%s", code);
+            room_named = 1;
+        }
+    }
+#endif
     /* (a private room: the host's own game is the relay, on the players' own network or at an address the host gave out
      * by hand, and This network (LAN) finds it by the host's beacons, which are only sent with direct connections on.
      * So there direct paths are on as before unless SSBU_NET_DIRECT=0; with a lobby server they are asked for
@@ -513,6 +552,10 @@ static BOOL CALLBACK configure_once(PINIT_ONCE once, void *param, void **ctx) {
     if ((v = getenv("SSBU_NET_PROTOCOL")) && (atoi(v) == NET_PROTOCOL || atoi(v) == NET_PROTOCOL_V3)) proto_wanted = atoi(v);
     else if (configured && !hosting) proto_wanted = protocol_from_file(proto_wanted);
     if (hosting || lan_mode) proto_wanted = NET_PROTOCOL;   /* (a private room's relay: version 2) */
+#if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
+    /* HDR's queue speaks version 2. Do not touch the user's saved protocol. */
+    if (getenv("SSU_HDR_MODE") && !strcmp(getenv("SSU_HDR_MODE"), "1")) proto_wanted = NET_PROTOCOL;
+#endif
     proto = proto_wanted;
     if (official_relay()) {   /* (v0.5.0: the account's name; 0.6.4: rooms and Battle Arenas straight between the players where it goes,
          * the relay behind it, once the player was told that the others then see the address and said yes: "off" in
@@ -543,7 +586,13 @@ static void configure(void) {
 static void configure_backend(void) { configure(); }
 
 static void start(void);
-int net_configured(void) { start(); return configured; }
+int net_configured(void) {
+#ifdef __PROSPERO__
+    if (!ps5_authenticated()) return 0;
+#endif
+    start();
+    return configured;
+}
 int net_log(void) { configure(); return logging; }
 const char *net_player_name(void) { configure_backend(); return net_backend ? net_backend->name() : name; }
 const char *net_relay_address(void) { configure(); return !hosting && !lan_mode && relay_text[0] ? relay_text : NULL; }
@@ -2056,9 +2105,24 @@ static int mod_file_hashed(const char *name) {
     }
     return 1;
 }
+/* The launcher and desktop walkers share the exact same filters and wire hash. */
+int ssu_net_mod_file(SsuNetMod *mod, const char *relative, uint64_t size) {
+    const char *leaf = strrchr(relative, '/');
+    leaf = leaf ? leaf + 1 : relative;
+    size_t n = strlen(relative);
+    char lower[1024];
+    if (!*leaf || n >= sizeof lower || *relative == '/') return 0;
+    if (!mod_file_hashed(leaf)) return 1;
+    for (size_t i = 0; i < n; i++) lower[i] = (char)tolower((unsigned char)relative[i]);
+    u8 le[8];
+    for (int k = 0; k < 8; k++) le[k] = (u8)(size >> (8 * k));
+    mod->sum += fnv64(fnv64(FNV0, lower, n), le, 8);
+    mod->files++;
+    return 1;
+}
 /* The sum over the files below dir (rel: their path in the mod, '/' between) of FNV-1a 64 of the path
  * in lower case, then of the size (8 bytes, little-endian): ssbu-recomp's tree_hash. */
-static u64 mod_tree_hash(const char *dir, const char *rel, int depth, int *files) {
+static u64 mod_tree_hash(const char *dir, const char *rel, int depth, int *files, int *ok) {
     u64 sum = 0;
     char sub[1024], r[1024];
 #ifdef _WIN32
@@ -2074,25 +2138,33 @@ static u64 mod_tree_hash(const char *dir, const char *rel, int depth, int *files
         snprintf(sub, sizeof sub, "%s/%s", dir, nm);
 #else
     DIR *dp = opendir(dir);
-    if (!dp) return 0;
-    for (struct dirent *de; (de = readdir(dp));) {
+    if (!dp) { *ok = 0; return 0; }
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dp);
+        if (!de) { if (errno) *ok = 0; break; }
         const char *nm = de->d_name;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
         struct stat st;
-        snprintf(sub, sizeof sub, "%s/%s", dir, nm);
-        if (stat(sub, &st)) continue;   /* (stat: a mod that is a link is read through it) */
+        if (snprintf(sub, sizeof sub, "%s/%s", dir, nm) >= (int)sizeof sub) { *ok = 0; continue; }
+#ifdef __PROSPERO__
+        if (lstat(sub, &st) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) { *ok = 0; continue; }
+#else
+        if (stat(sub, &st)) { *ok = 0; continue; }   /* PC installs can be links. */
+#endif
         int isdir = S_ISDIR(st.st_mode);
         u64 size = (u64)st.st_size;
 #endif
         if (strcmp(nm, ".") && strcmp(nm, "..")) {
             snprintf(r, sizeof r, "%s%s%s", rel, *rel ? "/" : "", nm);
             if (isdir) {
-                if (depth < 16) sum += mod_tree_hash(sub, r, depth + 1, files);
-            } else if (mod_file_hashed(nm)) {
-                u8 le[8];
-                for (char *s = r; *s; s++) *s = (char)tolower((unsigned char)*s);
-                for (int k = 0; k < 8; k++) le[k] = (u8)(size >> (8 * k));
-                sum += fnv64(fnv64(FNV0, r, strlen(r)), le, 8);
-                (*files)++;
+                if (depth < 16) sum += mod_tree_hash(sub, r, depth + 1, files, ok);
+                else *ok = 0;
+            } else {
+                SsuNetMod item = {0};
+                if (!ssu_net_mod_file(&item, r, size)) *ok = 0;
+                sum += item.sum;
+                *files += item.files;
             }
         }
 #ifdef _WIN32
@@ -2148,16 +2220,12 @@ static int applied_mods(const char *js, char (*out)[256], int max) {
 }
 typedef struct ModSum { char name[MOD_NAME + 1]; u32 hash; } ModSum;
 static int modsum_cmp(const void *a, const void *b) { return _stricmp(((const ModSum *)a)->name, ((const ModSum *)b)->name); }
-/* mod_set from the last apply's mods, once (a game started before an apply keeps the set it started with) */
-static void mod_set_make(void) {
-    static int done;
-    if (done) return;
-    done = 1;
-    const char *data = rt_data_dir ? rt_data_dir : "dump/modules";
+/* Both launchers use the same hash, sorting, patch marker and overflow entry.
+ * A PS5 overlay has physical paths separate from the PC install names. */
+static int pc_mod_roots(const char *data, char names[][256]) {
     char path[1024];
     static char js[1 << 20];
-    static char names[4096][256];
-    int count = 0, code = rt_code_patches_on();
+    int count = 0;
     snprintf(path, sizeof path, "%s/../mods/applied.json", data);
     FILE *f = fopen(path, "rb");
     js[0] = 0;
@@ -2172,10 +2240,17 @@ static void mod_set_make(void) {
         if ((f = fopen(path, "rb"))) { cfg[fread(cfg, 1, sizeof cfg - 1, f)] = 0; fclose(f); }
         if (strstr(cfg, "romfs_mods.layers") || strstr(js, "\"arcropolis\": true")) count = applied_mods(js, names, 4096);
     }
+    return count;
+}
+static int mod_set_build(const SsuNetMod *roots, int count, int code) {
+    const char *data = rt_data_dir ? rt_data_dir : "dump/modules";
+    static char names[4096][256];
+    if (!roots) count = pc_mod_roots(data, names);
+    if (!count && !code) { mod_set[0] = 0; mod_set_len = 1; return 1; }
     /* ARCropolis' code patches, on (rt_code_patches_on): an entry of their own, so a game with them and
      * one without are parted, and the room browser says so (mod_diff.h) */
     ModSum *m = count + code ? calloc((size_t)(count + code), sizeof *m) : NULL;
-    if (!m) return;
+    if (!m) return 0;
     if (code) {
         snprintf(m[count].name, sizeof m[count].name, "%s", MOD_CODE_PATCHES);
         u64 h = fnv64(FNV0, "WindowSmash: ARCropolis code patches, 13.0.5", 45);
@@ -2185,11 +2260,13 @@ static void mod_set_make(void) {
     count += code;
     for (int i = 0; i < applied; i++) {
         char dir[1024];
-        int files = 0;
-        snprintf(dir, sizeof dir, "%s/../../mods/%s", data, names[i]);
-        u64 h = mod_tree_hash(dir, "", 0, &files);
+        int files = 0, ok = 1;
+        const char *label = roots ? roots[i].name : names[i];
+        if (!roots) snprintf(dir, sizeof dir, "%s/../../mods/%s", data, label);
+        u64 h = roots ? roots[i].sum : mod_tree_hash(dir, "", 0, &files, &ok);
+        if (roots && (roots[i].files < 0 || !label || !label[0])) { free(m); return 0; }
         size_t k = 0;
-        for (const char *s = names[i]; *s && k < MOD_NAME; s++) m[i].name[k++] = (u8)*s >= 0x20 && *s != ',' ? *s : ' ';
+        for (const char *s = label; *s && k < MOD_NAME; s++) m[i].name[k++] = (u8)*s >= 0x20 && *s != ',' ? *s : ' ';
         m[i].name[k] = 0;
         m[i].hash = (u32)(h ^ h >> 32);
     }
@@ -2220,9 +2297,28 @@ static void mod_set_make(void) {
         w += 5 + l;
     }
     mod_set_len = (int)(w - mod_set);
-    fprintf(stderr, "[online] mods: %d applied (dump/mods/applied.json)%s: a mod set of %d entr%s\n", applied, code ? ", code patches on" : "",
-           mod_set[0], mod_set[0] == 1 ? "y" : "ies");
+    fprintf(stderr, "[online] mods: %d applied%s%s: a mod set of %d entr%s\n", applied, roots ? "" : " (dump/mods/applied.json)",
+            code ? ", code patches on" : "", mod_set[0], mod_set[0] == 1 ? "y" : "ies");
     free(m);
+    return 1;
+}
+
+/* Prepare before any network thread starts. Pending in-game changes must never
+ * change what this process advertises in Rooms, JOIN or Battle Arenas. */
+#if defined(__PROSPERO__) || defined(SSU_NET_MOD_TEST)
+int ssu_prepare_net_mods(const SsuNetMod *roots, int count, int patches) {
+    if (!roots || count < 0 || count > 4096 || patches < -1 || patches > 1) return 0;
+    return mod_set_build(roots, count, mod_switch_code_patches(patches, count));
+}
+#endif
+
+static void mod_set_make(void) {
+#ifndef __PROSPERO__
+    static int done;
+    if (done) return;
+    done = 1;
+    mod_set_build(NULL, 0, rt_code_patches_on());
+#endif
 }
 
 /* (the in-game NEX server's gatherings, hle_online.c) who may meet whom, as one short key: the game build, the lobby
@@ -3221,6 +3317,10 @@ static void leave(void) {
 
 /* Started on first use (the overlay asks every frame), once Winsock is up. */
 static void start(void) {
+#ifdef __PROSPERO__
+    /* Keep the one-time socket initialization available for a later sign-in. */
+    if (!ps5_authenticated()) return;
+#endif
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     BOOL pending;
     InitOnceBeginInitialize(&once, 0, &pending, NULL);
@@ -3357,6 +3457,12 @@ int net_sign_in_first(char *why, size_t n) {
 }
 
 void net_status(char *out, size_t n) {
+#ifdef __PROSPERO__
+    if (!ps5_authenticated()) {
+        snprintf(out, n, "%s", getenv("SSBU_ONLINE_TICKET_FILE") ? "Offline - select Online to sign in" : "Local play");
+        return;
+    }
+#endif
     start();
     if (net_backend) { net_backend->status(out,n); return; }
     if (!configured) { if (n) out[0] = 0; return; }

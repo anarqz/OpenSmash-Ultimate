@@ -32,6 +32,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__PROSPERO__) || defined(OPENSMASH_PS5_STARTUP)
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "host.h"
 #include "config_folder.h"
@@ -46,8 +51,16 @@
 
 static const char *const NAMES[CONFIG_FILES] = {"display.ini", "controllers.ini", "launcher.ini", "online_server.txt",
                                                 "online_name.txt", "online_direct.txt", "online_rooms_relay.txt", "online_protocol.txt",
-                                                "online_rollback.txt", "online_delay.txt", "online_max_ping.txt"};
+                                                "online_rollback.txt", "online_delay.txt", "online_max_ping.txt"
+#if defined(__PROSPERO__) || defined(OPENSMASH_PS5_STARTUP)
+                                                , "server_region.txt", "server_region_auto.txt"
+#endif
+};
+#if defined(__PROSPERO__) || defined(OPENSMASH_PS5_STARTUP)
+static char paths[CONFIG_FILES][4096];
+#else
 static char paths[CONFIG_FILES][64];
+#endif
 
 /* ---- files ------------------------------------------------------------------------------- */
 static int is_file(const char *path) {
@@ -311,8 +324,27 @@ static int migrate(void) {
 
 static BOOL CALLBACK init_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
+#if defined(__PROSPERO__) || defined(OPENSMASH_PS5_STARTUP)
+    /* The Skyline player runs from a different module tree. Both players
+     * must use the same writable settings, even before rt_data_dir is set. */
+    const char *root = getenv("SSU_CONFIG_ROOT");
+    if (!root || !*root) root = rt_data_dir && *rt_data_dir ? rt_data_dir : "/data/opensmash";
+    char folder[sizeof paths[0]];
+    int n = snprintf(folder, sizeof folder, "%s/config", root);
+    struct stat st;
+    if (n > 0 && (size_t)n < sizeof folder &&
+        (mkdir(folder, 0755) == 0 || (errno == EEXIST && !stat(folder, &st) && S_ISDIR(st.st_mode))))
+        set_paths(folder);
+    else
+        set_paths(root);
+    /* There is no desktop launcher to install the initial server file.
+     * Seed only a missing file. In particular, "off" is an explicit choice. */
+    if (stat(paths[CONFIG_ONLINE_SERVER], &st) && errno == ENOENT)
+        settings_line_write(paths[CONFIG_ONLINE_SERVER], "auto");
+#else
     set_paths(FOLDER);   /* (where migrate looks and writes) */
     if (!migrate()) set_paths(".");
+#endif
     return TRUE;
 }
 
@@ -320,6 +352,8 @@ const char *config_path(enum ConfigFile file) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, init_once, NULL, NULL);
     if ((unsigned)file >= CONFIG_FILES) return NULL;
+#if !defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
     if (file == CONFIG_ONLINE_SERVER && !is_file(paths[file])) return NAMES[file];   /* (the port's own) */
+#endif
     return paths[file];
 }

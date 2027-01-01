@@ -608,6 +608,61 @@ static void run_list(Channel *ch, const u32 *w, u64 n) {
     }
 }
 
+/* A single packet may cross into an unrelated backing page. Assemble the
+ * entire list before running any commands so a missing page cannot leave the
+ * channel halfway through an update. */
+static int read_command_list(u64 va, u64 bytes, u64 contiguous, u32 *list) {
+    if (va >= (1ull << 40) || bytes > (1ull << 40) - va) return 0;
+    for (u64 done = 0; done < bytes;) {
+        u64 take = bytes - done;
+        u64 src = contiguous ? contiguous + done : gpu_va_to_guest(va + done);
+        if (!src) return 0;
+        u64 page_left = 0x1000 - ((va + done) & 0xfff);
+        if (!contiguous && take > page_left) take = page_left;
+#ifdef __PROSPERO__
+        u64 fault;
+        if (rt_checked_guest_buffer((u8 *)list + done, P(void, src), (size_t)take, 0, &fault) < 0) return 0;
+#else
+        memcpy((u8 *)list + done, P(void, src), (size_t)take);
+#endif
+        done += take;
+    }
+    return 1;
+}
+
+/* A list in one piece runs where it is; one of pages apart (or, on the PS5, any: each needs a checked copy) is put
+ * together first. Submissions are serialized by the queue worker or the device lock (gpu.h): the buffers are kept. */
+static void run_checked_list(Channel *ch, u64 va, u64 words) {
+#ifdef __PROSPERO__
+    static u32 local[65536];   /* (256 KiB outside the thread stack: common lists above 4 KiB avoid malloc/free per job) */
+#else
+    static u32 local[1024];
+#endif
+    static u32 *large;
+    static size_t capacity;
+    size_t bytes = (size_t)words * sizeof *local;
+    u64 g = gpu_va_contiguous(va, bytes);
+#ifndef __PROSPERO__
+    if (g) { run_list(ch, P(u32, g), words); return; }
+#endif
+    u32 *list = local;
+    if (bytes > sizeof local) {
+        if (bytes > capacity) {
+            u32 *next = realloc(large, bytes);
+            if (!next) { fprintf(stderr, "[gpu] insufficient memory to read command list\n"); return; }
+            large = next;
+            capacity = bytes;
+        }
+        list = large;
+    }
+    if (read_command_list(va, bytes, g, list)) run_list(ch, list, words);
+    else {
+        static u32 missed;
+        if (__atomic_fetch_add(&missed, 1, __ATOMIC_RELAXED) < 8)
+            fprintf(stderr, "[gpu] skipped unreadable command list at %#llx\n", (unsigned long long)va);
+    }
+}
+
 void gpu_submit(u32 channel, const u64 *entries, u32 count) {
     Channel *ch = &channels[channel & 0xFF];
     gpu_stat_batches++;
@@ -620,8 +675,26 @@ void gpu_submit(u32 channel, const u64 *entries, u32 count) {
         gpu_apart_entries(entries, count, i);
         if (gpu_apart_on) { const u32 *own = gpu_apart_list(i); if (own) run_list(ch, own, words); continue; }
 #endif
-        u64 g = guest(va);
-        if (g) run_list(ch, P(u32, g), words);
+        run_checked_list(ch, va, words);
     }
     gfx_stream_end();
+}
+
+/* (the PS5 launcher's boot_gpu.c; tests) After the last submission, before another game session. */
+void gpu_release_channels(void) {
+    for (size_t i = 0; i < sizeof channels / sizeof *channels; ++i) {
+        Channel *ch = &channels[i];
+        for (size_t j = 0; j < sizeof ch->sub / sizeof *ch->sub; ++j) {
+            Engine *e = ch->sub[j];
+            if (!e) continue;
+            if (e->mme) {
+                free(e->mme->params);
+                free(e->mme);
+            }
+            free(e);
+        }
+        *ch = (Channel){0};
+    }
+    memset(blit_dst, 0, sizeof blit_dst);
+    blit_dst_next = 0;
 }

@@ -22,7 +22,7 @@
 #include <dirent.h>
 #include <execinfo.h>
 #include <fcntl.h>
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__PROSPERO__)
 #include <linux/futex.h>
 #include <linux/userfaultfd.h>
 #endif
@@ -30,10 +30,14 @@
 #include <stdarg.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#ifndef __PROSPERO__   /* (the PS5 has neither header: rand_s and gettid differ there) */
 #include <sys/random.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
+#ifndef __PROSPERO__
 #include <sys/syscall.h>
+#endif
 #include <sched.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -44,6 +48,11 @@
 #endif
 
 #include <windows.h>
+#ifdef __PROSPERO__
+#include <immintrin.h>
+#include <pthread_np.h>
+#include <ps5platform/shm.h>
+#endif
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -72,22 +81,13 @@ DWORD rt_win32_error(int err) {
 static BOOL fail_errno(void) { last_error = rt_win32_error(errno); return FALSE; }
 
 /* ---- locks and condition variables ------------------------------------------------------- */
+#ifndef __PROSPERO__   /* PS5 uses the POSIX implementation in ps5/conditions.c. */
 #ifndef __APPLE__
 _Static_assert(offsetof(CRITICAL_SECTION, OwningThread) == offsetof(pthread_mutex_t, __data.__owner) && sizeof(CRITICAL_SECTION) == sizeof(pthread_mutex_t),
                "CRITICAL_SECTION's OwningThread is glibc's mutex owner");
 #endif
 
-void InitializeCriticalSection(CRITICAL_SECTION *cs) {
-    pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&cs->m, &a);
-    pthread_mutexattr_destroy(&a);
-#ifdef __APPLE__
-    cs->OwningThread = 0;
-    cs->depth = 0;
-#endif
-}
+#include "posix_init.inc"
 
 #ifdef __APPLE__
 /* (runtime/macos/platform.c: os_sync_wait_on_address, or __ulock_wait2 before macOS 14.4) */
@@ -159,17 +159,7 @@ BOOL SleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, DWORD ms, ULO
     return TRUE;
 }
 
-BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn, PVOID param, LPVOID *context) {
-    if (__atomic_load_n(&once->done, __ATOMIC_ACQUIRE)) return TRUE;
-    pthread_mutex_lock(&once->m);
-    BOOL ok = TRUE;
-    if (!once->done) {
-        ok = fn(once, param, context);
-        if (ok) __atomic_store_n(&once->done, 1, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&once->m);
-    return ok;
-}
+#endif
 
 BOOL InitOnceBeginInitialize(LPINIT_ONCE once, DWORD flags, PBOOL pending, LPVOID *context) {
     (void)flags; (void)context;
@@ -190,6 +180,9 @@ BOOL InitOnceComplete(LPINIT_ONCE once, DWORD flags, LPVOID context) {
 /* ---- handles ------------------------------------------------------------------------------ */
 enum { H_THREAD = 1, H_EVENT, H_FILE, H_FIND, H_TIMER };
 #define H_MAGIC 0x52544831u
+#ifdef __PROSPERO__
+typedef struct { int valid, policy, level; } ThreadPriority;
+#endif
 
 typedef struct Obj {
     u32 magic;
@@ -200,6 +193,13 @@ typedef struct Obj {
     int signaled, manual;          /* events; threads: signaled once finished */
     int multi;                     /* waits on several objects that look at this one (Linux) */
     pthread_t thread;
+#ifdef __PROSPERO__
+    ThreadPriority inherited_priority;
+    struct Obj *next_finished;
+    pthread_t finished_thread;
+    void *stack_range;
+    size_t stack_range_size;
+#endif
     volatile RtTid tid;
     LPTHREAD_START_ROUTINE fn;
     void *param;
@@ -211,6 +211,10 @@ typedef struct Obj {
     int armed;
     char dir_path[1024], pattern[256];
 } Obj;
+#ifdef __PROSPERO__
+static __thread Obj *calling_thread;            /* (the handle CreateThread gave this thread: DuplicateHandle's) */
+static __thread stack_t owned_signal_stack;     /* (rt_thread_signal_stack's, let go at the thread's end) */
+#endif
 
 #define PSEUDO_PROCESS ((HANDLE)(intptr_t)-1)
 #define PSEUDO_THREAD ((HANDLE)(intptr_t)-2)
@@ -297,8 +301,18 @@ static u64 monotonic_ns(void) {
 }
 
 static void sleep_until_ns(u64 t) {
+#ifdef __PROSPERO__
+    for (;;) {
+        u64 now = monotonic_ns();
+        if (now >= t) return;
+        u64 left = t - now;
+        struct timespec interval = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
+        if (nanosleep(&interval, NULL) == 0 || errno != EINTR) return;
+    }
+#else
     struct timespec ts = {(time_t)(t / 1000000000ull), (long)(t % 1000000000ull)};
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+#endif
 }
 #endif
 
@@ -500,6 +514,8 @@ static pthread_mutex_t descs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #ifdef __APPLE__
 static RtTid self_tid(void) { return pthread_mach_thread_np(pthread_self()); }   /* (no system call, no thread-local) */
+#elif defined(__PROSPERO__)
+static RtTid self_tid(void) { return pthread_getthreadid_np(); }
 #else
 static RtTid self_tid(void) { return gettid(); }
 #endif
@@ -532,19 +548,157 @@ DWORD GetCurrentProcessId(void) { return (DWORD)getpid(); }
 HANDLE GetCurrentThread(void) { return PSEUDO_THREAD; }
 HANDLE GetCurrentProcess(void) { return PSEUDO_PROCESS; }
 
+#ifdef __PROSPERO__
+enum { PS5_STACK_GUARD = 0x10000 };
+static void *ps5_stack_range(size_t usable) {
+    void *base = NULL;
+    if (usable > SIZE_MAX - PS5_STACK_GUARD ||
+        ps5_vrange_reserve(usable + PS5_STACK_GUARD, NULL, PS5_STACK_GUARD, &base)) return NULL;
+    if (ps5_vrange_commit((u8 *)base + PS5_STACK_GUARD, usable, PS5_SHM_READ | PS5_SHM_WRITE)) {
+        ps5_vrange_release(base, usable + PS5_STACK_GUARD);
+        return NULL;
+    }
+    return base;
+}
+
+/* A detached Win32 handle can close while its pthread still occupies the supplied stack.
+ * Join completed pthreads before returning their stack memory to the title. */
+static pthread_mutex_t finished_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t finished_ready = PTHREAD_COND_INITIALIZER;
+static Obj *finished_threads;
+static int collector_started;
+
+static void *collect_stacks(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&finished_lock);
+    for (;;) {
+        while (!finished_threads) pthread_cond_wait(&finished_ready, &finished_lock);
+        Obj *o = finished_threads;
+        finished_threads = o->next_finished;
+        pthread_mutex_unlock(&finished_lock);
+        int err = pthread_join(o->finished_thread, NULL);
+        if (!err) ps5_vrange_release(o->stack_range, o->stack_range_size);
+        else fprintf(stderr, "[thread] could not join completed PS5 worker (%d)\n", err);
+        obj_release(o);
+        pthread_mutex_lock(&finished_lock);
+    }
+    return NULL;
+}
+
+static int start_stack_collector(void) {
+    pthread_mutex_lock(&finished_lock);
+    int err = 0;
+    if (!collector_started) {
+        pthread_attr_t attrs;
+        err = pthread_attr_init(&attrs);
+        if (!err) {
+            pthread_t thread;
+            err = pthread_attr_setstacksize(&attrs, 512u << 10);
+            if (!err) err = pthread_attr_setdetachstate(&attrs, PTHREAD_CREATE_DETACHED);
+            if (!err) err = pthread_create(&thread, &attrs, collect_stacks, NULL);
+            pthread_attr_destroy(&attrs);
+        }
+        collector_started = !err;
+    }
+    pthread_mutex_unlock(&finished_lock);
+    return err;
+}
+#endif
+
 /* A signal stack for every thread we start, so that a fault report (stack overflows included)
  * has room to run. */
+#ifdef __PROSPERO__
+/* (the PS5: only where the thread has none yet, and kept to be let go at its end: thread_finished) */
+void rt_thread_signal_stack(void) {
+    stack_t previous;
+    if (sigaltstack(NULL, &previous) || !(previous.ss_flags & SS_DISABLE)) return;
+    stack_t ss = {0};
+    ss.ss_size = 256 << 10;
+    ss.ss_sp = mmap(NULL, ss.ss_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ss.ss_sp == MAP_FAILED) return;
+    if (sigaltstack(&ss, NULL)) munmap(ss.ss_sp, ss.ss_size);
+    else owned_signal_stack = ss;
+}
+#else
 void rt_thread_signal_stack(void) {
     stack_t ss = {0};
     ss.ss_size = 256 << 10;
     ss.ss_sp = mmap(NULL, ss.ss_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ss.ss_sp != MAP_FAILED) sigaltstack(&ss, NULL);
 }
+#endif
 
 /* Where this thread's part of its stack starts: thread_start's frame, for NtCurrentTeb (below). What lies above it
  * is the system's (glibc: the thread's own structure and thread-local variables), never the rollback's to put back. */
 static __thread void *entry_frame;
 
+#ifdef __PROSPERO__
+/* The PS5's threads end in a cleanup handler, so that ExitThread (pthread_exit) signals the handle too, and their
+ * stacks go back to the title through collect_stacks once they are joined. */
+static void thread_finished(void *arg) {
+    Obj *o = arg;
+    if (owned_signal_stack.ss_sp) {
+        stack_t active, disabled = {.ss_flags = SS_DISABLE};
+        if (!sigaltstack(NULL, &active) &&
+            (active.ss_sp != owned_signal_stack.ss_sp || !sigaltstack(&disabled, NULL)))
+            munmap(owned_signal_stack.ss_sp, owned_signal_stack.ss_size);
+    }
+    forget_description(o->tid);
+    obj_signal(o);
+    calling_thread = NULL;
+    pthread_mutex_lock(&finished_lock);
+    o->finished_thread = pthread_self();
+    o->next_finished = finished_threads;
+    finished_threads = o;
+    pthread_cond_signal(&finished_ready);
+    pthread_mutex_unlock(&finished_lock);
+}
+
+static void *thread_start(void *arg) {
+    Obj *o = calling_thread = arg;
+    entry_frame = __builtin_frame_address(0);
+    __atomic_store_n(&o->tid, self_tid(), __ATOMIC_RELEASE);
+    pthread_cleanup_push(thread_finished, o);
+    rt_thread_signal_stack();
+    o->fn(o->param);
+    pthread_cleanup_pop(1);
+    return NULL;
+}
+
+HANDLE CreateThread(void *security, SIZE_T stack, LPTHREAD_START_ROUTINE fn, LPVOID param, DWORD flags, DWORD *id) {
+    (void)security; (void)flags;
+    Obj *o = new_obj(H_THREAD);
+    if (!o) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    o->fn = fn;
+    o->param = param;
+    o->refs = 2;   /* the caller's handle and the thread itself */
+    pthread_attr_t a;
+    int err = pthread_attr_init(&a);
+    if (err) { o->refs = 1; obj_release(o); last_error = rt_win32_error(err); return NULL; }
+    if (!stack) stack = 2u << 20;
+    err = start_stack_collector();
+    if (stack > SIZE_MAX - 0xffff) err = ENOMEM;
+    stack = (stack + 0xFFFF) & ~(SIZE_T)0xFFFF;
+    if (!err) {
+        o->stack_range = ps5_stack_range(stack);
+        o->stack_range_size = stack + PS5_STACK_GUARD;
+        err = o->stack_range ? pthread_attr_setstack(&a, (u8 *)o->stack_range + PS5_STACK_GUARD, stack) : ENOMEM;
+    }
+    if (!err) err = pthread_create(&o->thread, &a, thread_start, o);
+    pthread_attr_destroy(&a);
+    if (err) {
+        if (o->stack_range) ps5_vrange_release(o->stack_range, o->stack_range_size);
+        fprintf(stderr, "[thread] PS5 worker with %zu KiB stack could not start (pthread error %d)\n", (size_t)stack >> 10, err);
+        o->refs = 1; obj_release(o); last_error = rt_win32_error(err); return NULL;
+    }
+    if (id) {
+        RtTid tid;
+        while (!(tid = __atomic_load_n(&o->tid, __ATOMIC_ACQUIRE))) sched_yield();
+        *id = (DWORD)tid;
+    }
+    return o;
+}
+#else
 static void *thread_start(void *arg) {
     Obj *o = arg;
     entry_frame = __builtin_frame_address(0);
@@ -582,6 +736,7 @@ HANDLE CreateThread(void *security, SIZE_T stack, LPTHREAD_START_ROUTINE fn, LPV
     if (id) { while (!o->tid) sched_yield(); *id = (DWORD)o->tid; }
     return o;
 }
+#endif
 
 void ExitThread(DWORD code) {
     (void)code;
@@ -603,6 +758,9 @@ pthread_t rt_thread_pthread(HANDLE thread) {
 
 BOOL DuplicateHandle(HANDLE src_process, HANDLE src, HANDLE dst_process, HANDLE *dst, DWORD access, BOOL inherit, DWORD options) {
     (void)src_process; (void)dst_process; (void)access; (void)inherit; (void)options;
+#ifdef __PROSPERO__   /* (a thread CreateThread made: its own handle, which its end signals) */
+    if (src == PSEUDO_THREAD && calling_thread) src = calling_thread;
+#endif
     if (src == PSEUDO_THREAD) {   /* a real handle for the calling thread */
         Obj *o = new_obj(H_THREAD);
         o->thread = pthread_self();
@@ -657,16 +815,51 @@ HRESULT SetThreadDescription(HANDLE thread, PCWSTR description) {
     set_description(tid, text);
     char shortname[16];
     snprintf(shortname, sizeof shortname, "%s", text);
+#ifdef __PROSPERO__
+    pthread_set_name_np(thread == PSEUDO_THREAD ? pthread_self() : rt_thread_pthread(thread), shortname);
+#else
     pthread_setname_np(thread == PSEUDO_THREAD ? pthread_self() : rt_thread_pthread(thread), shortname);
+#endif
     return S_OK;
 }
 
 BOOL SetThreadPriority(HANDLE thread, int priority) {
+#ifdef __PROSPERO__
+    static __thread ThreadPriority initial;
+    Obj *o = thread == PSEUDO_THREAD ? calling_thread : obj_of(thread, H_THREAD);
+    pthread_t target = thread == PSEUDO_THREAD ? pthread_self() : (o ? o->thread : NULL);
+    if (!target) { last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    ThreadPriority *base = o ? &o->inherited_priority : &initial;
+    if (o) pthread_mutex_lock(&o->m);
+    int policy;
+    struct sched_param param;
+    int err = pthread_getschedparam(target, &policy, &param);
+    if (!err) {
+        if (!base->valid || base->policy != policy)
+            *base = (ThreadPriority){1, policy, param.sched_priority};
+        int low = sched_get_priority_min(policy), high = sched_get_priority_max(policy);
+        if (low == -1 || high == -1) err = errno;
+        else {
+            int delta = priority < -2 ? -2 : priority > 2 ? 2 : priority;
+            int desired = base->level + delta;
+            if (desired < low) desired = low;
+            if (desired > high) desired = high;
+            if (desired != param.sched_priority) {
+                param.sched_priority = desired;
+                err = pthread_setschedparam(target, policy, &param);
+            }
+        }
+    }
+    if (o) pthread_mutex_unlock(&o->m);
+    if (err) { last_error = rt_win32_error(err); return FALSE; }
+    return TRUE;
+#else
     RtTid tid = thread == PSEUDO_THREAD ? self_tid() : rt_thread_tid(thread);
     if (!tid) return FALSE;
     int nice = priority <= THREAD_PRIORITY_LOWEST ? 5 : priority == THREAD_PRIORITY_BELOW_NORMAL ? 2 : 0;
     setpriority(PRIO_PROCESS, (id_t)tid, nice);   /* (raising priority needs privileges: left as it is) */
     return TRUE;
+#endif
 }
 #endif
 
@@ -684,7 +877,7 @@ void Sleep(DWORD ms) {
 }
 
 /* ---- fibers ------------------------------------------------------------------------------- */
-#ifndef __APPLE__   /* (macOS: runtime/macos/fiber.c and fiber_arm64.S) */
+#ifndef __APPLE__   /* (macOS: runtime/macos/fiber.c and fiber_arm64.S; Linux and the PS5 share x86-64's here) */
 /* A host fiber. The first 0x500 bytes are the block the rollback (hle_fiber.c) saves and restores
  * whole, and the layout ssbu-recomp's rollback reads too: StackBase at +0x10 (where the stack
  * starts, its highest address), StackLimit at +0x18, DeallocationStack at +0x20 (its lowest),
@@ -762,6 +955,13 @@ LPVOID ConvertThreadToFiberEx(LPVOID param, DWORD flags) {
     /* The block: this thread's own stack, as the TEB says, and where it is now. The thread's
      * frames below the current stack pointer are its own (saved with the thread, not here). */
     NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+#ifdef __PROSPERO__   /* (no bounds known: NtCurrentTeb asks again next time) */
+    if (!tib->StackBase || !tib->StackLimit) {
+        free(f);
+        last_error = ERROR_INVALID_ADDRESS;
+        return NULL;
+    }
+#endif
     char probe = 0;
     void *now = &probe;   /* (a slot of this frame: near the stack pointer, never far above it) */
     u8 *blk = f->blk;
@@ -776,16 +976,60 @@ LPVOID ConvertThreadToFiberEx(LPVOID param, DWORD flags) {
 }
 LPVOID ConvertThreadToFiber(LPVOID param) { return ConvertThreadToFiberEx(param, 0); }
 
+#ifdef __PROSPERO__
+/* Freed fiber stacks kept for the next fiber of the same size. hle_fiber.c gives each fresh guest fiber a new host
+ * fiber (2 MiB of stack) and deletes the one it replaces, many times a frame in a fight; reserving, committing and
+ * releasing each time cost the game thread ~5-8% of its time (the platform's release scans its whole table of units:
+ * ROLLBACK-PLAN.md, profiles 1 and 2). A reused stack keeps its guard below it; nothing reads a fresh fiber's stack
+ * before writing it. At most FIBER_POOL stacks wait (2 MiB each). */
+enum { FIBER_POOL = 8 };
+static pthread_mutex_t fiber_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { void *stack; size_t bytes; } fiber_pool[FIBER_POOL];
+static int fiber_pooled;
+static void *pooled_fiber_stack(size_t bytes) {
+    void *p = NULL;
+    pthread_mutex_lock(&fiber_pool_lock);
+    for (int i = 0; i < fiber_pooled; i++)
+        if (fiber_pool[i].bytes == bytes) { p = fiber_pool[i].stack; fiber_pool[i] = fiber_pool[--fiber_pooled]; break; }
+    pthread_mutex_unlock(&fiber_pool_lock);
+    return p;
+}
+#endif
+
+/* A fiber's stack back (the PS5: to the pool above, else to the system). */
+static void free_fiber_stack(void *stack, size_t bytes) {
+#ifdef __PROSPERO__
+    pthread_mutex_lock(&fiber_pool_lock);
+    if (fiber_pooled < FIBER_POOL) {
+        fiber_pool[fiber_pooled].stack = stack;
+        fiber_pool[fiber_pooled++].bytes = bytes;
+        stack = NULL;
+    }
+    pthread_mutex_unlock(&fiber_pool_lock);
+    if (stack) ps5_vrange_release(stack, bytes);
+#else
+    munmap(stack, bytes);
+#endif
+}
+
 LPVOID CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, LPFIBER_START_ROUTINE fn, LPVOID param) {
     (void)flags;   /* (the control words are saved and restored either way: FIBER_FLAG_FLOAT_SWITCH
                     is what hle_fiber.c passes, and it is the one that matters) */
     size_t size = reserve ? reserve : commit ? commit : (1u << 20);
+#ifdef __PROSPERO__
+    if (size > SIZE_MAX - 0x1ffff) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    size = (size + 0xFFFF) & ~(size_t)0xFFFF;
+    u8 *stack = pooled_fiber_stack(size + 0x10000);
+    if (!stack) stack = ps5_stack_range(size);
+    if (!stack) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+#else
     size = (size + 0xFFFF) & ~(size_t)0xFFFF;
     u8 *stack = mmap(NULL, size + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (stack == MAP_FAILED) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     mprotect(stack, 0x10000, PROT_NONE);   /* a guard below */
+#endif
     Fiber *f = calloc(1, sizeof *f);
-    if (!f) { munmap(stack, size + 0x10000); last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (!f) { free_fiber_stack(stack, size + 0x10000); last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     f->fn = fn;
     f->param = param;
     f->stack = stack;
@@ -827,12 +1071,16 @@ void SwitchToFiber(LPVOID fiber) {
 void DeleteFiber(LPVOID fiber) {
     Fiber *f = fiber;
     if (!f || f == current_fiber) return;
-    if (f->stack) munmap(f->stack, f->stack_size);
+    if (f->stack) free_fiber_stack(f->stack, f->stack_size);
     free(f);
 }
 BOOL IsThreadAFiber(void) { return current_fiber != NULL; }
 PVOID GetFiberData(void) { return current_fiber ? current_fiber->param : NULL; }
 PVOID GetCurrentFiber(void) { return current_fiber; }
+#ifdef OPENSMASH_PS5_STARTUP
+/* The bounded startup runner has unwound to the original pthread stack. */
+void boot_detach_host_fiber(void) { current_fiber = NULL; }
+#endif
 #endif
 
 /* ---- time --------------------------------------------------------------------------------- */
@@ -900,6 +1148,7 @@ void GetSystemTimeAsFileTime(FILETIME *t) {
 }
 
 /* ---- memory ------------------------------------------------------------------------------- */
+#ifndef __PROSPERO__   /* Guest pages and write tracking use a separate PS5 backend. */
 #ifndef __APPLE__   /* (macOS: runtime/macos/memory.c, with the write watch) */
 #define PAGE 4096ull
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1352,6 +1601,7 @@ UINT ResetWriteWatch(LPVOID base, SIZE_T size) {
 }
 #endif
 
+#endif
 /* ---- files -------------------------------------------------------------------------------- */
 const char *rt_unix_path(const char *path, char *buf, size_t n) {
     snprintf(buf, n, "%s", path);
@@ -1383,7 +1633,7 @@ HANDLE CreateFileA(LPCSTR path, DWORD access, DWORD share, void *security, DWORD
     if (!fstat(fd, &st) && S_ISDIR(st.st_mode)) { close(fd); last_error = ERROR_ACCESS_DENIED; return INVALID_HANDLE_VALUE; }
 #ifdef __APPLE__
     if (flags & FILE_FLAG_RANDOM_ACCESS) fcntl(fd, F_RDAHEAD, 0);   /* (no read-ahead: macOS's posix_fadvise) */
-#else
+#elif !defined(__PROSPERO__)
     if (flags & FILE_FLAG_RANDOM_ACCESS) posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
 #endif
     Obj *o = new_obj(H_FILE);
@@ -1431,6 +1681,8 @@ static ssize_t read_some(int fd, void *buf, size_t n, off_t offset, int position
     if (!positional && start >= 0) lseek(fd, start, SEEK_SET);
     if (!rt_ww_storable(buf, n)) { errno = EFAULT; return -1; }   /* (memory no store can go to: not the watch's doing) */
     return read_bounced(fd, buf, n, offset, positional);
+#elif defined(__PROSPERO__)
+    return positional ? pread(fd, buf, n, offset) : read(fd, buf, n);
 #else
     ssize_t r = positional ? pread(fd, buf, n, offset) : read(fd, buf, n);
     if (r < 0 && errno == EFAULT && ww_mode == WW_PROTECT) {
@@ -1605,7 +1857,11 @@ failed:
  * is not a failure: the move is made, without that promise. An I/O error is: FALSE, with the move
  * made. */
 static int flushed(const char *path, int full) {   /* 0 with errno on a real failure */
+#ifdef __PROSPERO__   /* (the PS5 opens a folder only as one) */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | (full ? O_DIRECTORY : 0));
+#else
     int fd = open(path, O_RDONLY | O_CLOEXEC);
+#endif
     if (fd < 0) return 0;
     int r = full ? full_fsync(fd) : fsync(fd), err = errno;
     close(fd);
@@ -1616,7 +1872,14 @@ BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags) {
     char a[4096], b[4096];
     rt_unix_path(from, a, sizeof a);
     rt_unix_path(to, b, sizeof b);
-    if (flags & MOVEFILE_REPLACE_EXISTING ? rename(a, b) : rename_noreplace(a, b)) return fail_errno();
+    if (flags & MOVEFILE_REPLACE_EXISTING ? rename(a, b) : rename_noreplace(a, b)) {
+#ifdef __PROSPERO__
+        int err = errno;
+        fprintf(stderr, "[fs] rename failed for %s to %s (errno %d)\n", a, b, err);
+        errno = err;
+#endif
+        return fail_errno();
+    }
     if (!(flags & MOVEFILE_WRITE_THROUGH)) return TRUE;
     if (!flushed(b, 0)) return fail_errno();
     char *slash = strrchr(b, '/');
@@ -1796,7 +2059,14 @@ BOOL FindClose(HANDLE h) { return CloseHandle(h); }
 
 /* ---- the process -------------------------------------------------------------------------- */
 errno_t rand_s(unsigned int *value) {
-#ifdef __APPLE__
+#if defined(__PROSPERO__)
+    /* The PS5 build targets Zen 2. Its hardware RNG can briefly be busy. */
+    if (!value) return EINVAL;
+    for (int attempt = 0; attempt < 10; ++attempt)
+        if (_rdrand32_step(value)) return 0;
+    *value = 0;
+    return EIO;
+#elif defined(__APPLE__)
     arc4random_buf(value, sizeof *value);
     return 0;
 #else
@@ -1809,6 +2079,7 @@ void ExitProcess(UINT code) {
     _exit((int)code);
 }
 
+#ifndef __PROSPERO__   /* Desktop diagnostics and thread context inspection. */
 #ifdef __APPLE__   /* (the program's Mach-O header: where it is loaded) */
 HMODULE GetModuleHandleW(LPCWSTR name) { return name ? NULL : (HMODULE)&_mh_execute_header; }
 HMODULE GetModuleHandleA(LPCSTR name) { return name ? NULL : (HMODULE)&_mh_execute_header; }
@@ -1816,6 +2087,7 @@ HMODULE GetModuleHandleA(LPCSTR name) { return name ? NULL : (HMODULE)&_mh_execu
 extern char __executable_start[];
 HMODULE GetModuleHandleW(LPCWSTR name) { return name ? NULL : (HMODULE)__executable_start; }
 HMODULE GetModuleHandleA(LPCSTR name) { return name ? NULL : (HMODULE)__executable_start; }
+#endif
 #endif
 
 USHORT CaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
@@ -1827,6 +2099,7 @@ USHORT CaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash
     return out;
 }
 
+#ifndef __PROSPERO__
 void OutputDebugStringA(LPCSTR text) { fputs(text, stderr); }
 
 #ifdef __APPLE__
@@ -1858,6 +2131,8 @@ BOOL IsDebuggerPresent(void) {
 __attribute__((weak)) int rt_fiber_stack(void **base, void **limit) { (void)base; (void)limit; return 0; }
 #endif
 
+#endif /* desktop diagnostics */
+
 /* This thread's stack bounds, as the TEB's (StackBase the top, StackLimit the bottom). Filled
  * once per thread, on first use: Linux from pthread_getattr_np, macOS from the thread's stack
  * address and size. gpu_vk_landing.c and hle_rb_state.c's stack_base() read them.
@@ -1865,13 +2140,16 @@ __attribute__((weak)) int rt_fiber_stack(void **base, void **limit) { (void)base
  * thread's own structure (struct pthread) and its thread-local variables at the end of the same block, and
  * pthread_getattr_np counts them in. The rollback saves the stack up to StackBase and puts it back at a load: with
  * them inside, a load puts an old copy of glibc's own data back (probably 0.6.0's crash in the next wait on Linux).
- * tests/test_thread_stack.py checks it. */
+ * tests/test_thread_stack.py checks it. The PS5 reads its bounds with FreeBSD's pthread_attr_get_np, and asks again
+ * until it has them. */
 void *NtCurrentTeb(void) {
     static __thread NT_TIB tib;
     static __thread int filled;
     static __thread void *thread_base, *thread_limit;
     if (!filled) {
+#ifndef __PROSPERO__
         filled = 1;
+#endif
         memset(&tib, 0, sizeof tib);
         tib.Self = &tib;
 #ifdef __APPLE__
@@ -1883,14 +2161,24 @@ void *NtCurrentTeb(void) {
         pthread_attr_t attr;
         void *base = NULL;
         size_t size = 0;
+#ifdef __PROSPERO__
+        if (!pthread_attr_init(&attr)) {
+            if (!pthread_attr_get_np(pthread_self(), &attr)) pthread_attr_getstack(&attr, &base, &size);
+            pthread_attr_destroy(&attr);
+        }
+#else
         if (!pthread_getattr_np(pthread_self(), &attr)) {
             pthread_attr_getstack(&attr, &base, &size);
             pthread_attr_destroy(&attr);
         }
+#endif
         if (base) {
             thread_base = (void *)((uintptr_t)base + size);
             thread_limit = base;
         }
+#endif
+#ifdef __PROSPERO__
+        filled = thread_base && thread_limit;
 #endif
     }
     /* (on a fiber, the TEB's stack is the fiber's, as Windows' switches it with the fiber: the
@@ -1909,6 +2197,7 @@ void *NtCurrentTeb(void) {
     return &tib;
 }
 
+#ifndef __PROSPERO__ /* desktop context inspection */
 #if defined(__x86_64__)
 /* RtlCaptureContext and RtlRestoreContext, as ReactOS's amd64 versions do (sdk/lib/rtl/amd64/
  * except_asm.S): capture fills the general-purpose registers, the instruction pointer (the
@@ -2162,3 +2451,4 @@ int MessageBoxW(HWND owner, PCWSTR text, PCWSTR caption, UINT type) {
     else fprintf(stderr, "%s\n", t);
     return IDOK;
 }
+#endif

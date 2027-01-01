@@ -37,7 +37,11 @@ HLE(_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm) {
     u8 *p = G2W(c->x[0], c->x[1]);
     for (u64 i = 0; i < c->x[1]; i++) {
         unsigned int r;
+#ifdef __PROSPERO__
+        if (rand_s(&r)) rt_fatal("nn::crypto: system random source unavailable");
+#else
         rand_s(&r);
+#endif
         p[i] = (u8)r;
     }
 }

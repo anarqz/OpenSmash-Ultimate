@@ -39,9 +39,15 @@
 
 #include "config_folder.h"
 #include "pad.h"
+#ifdef __PROSPERO__
+#include "ps5/prompt_controls.h"
+#endif
 #include "padusb.h"
 #include "padble.h"
 #include "settings.h"
+#ifdef __PROSPERO__
+#include "platform.h"
+#endif
 #ifdef SSBU_HAVE_SDL3
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_gamepad.h>
@@ -1593,6 +1599,72 @@ static void log_connect(const Dev *d) {
     else fprintf(stderr, "[input] \"%s\" (%s) connected, but all 8 players are taken\n", d->name, d->type);
 }
 
+#ifdef __PROSPERO__
+static void dualsense_poll(PadState fresh[PAD_SLOTS], char names[PAD_SLOTS][48], PadInfo info[PAD_SLOTS], int trace) {
+    static u32 previous_buttons[PAD_PLAYERS];
+    static SsuFaceGate gates[PAD_PLAYERS];
+    _Static_assert(RB_SOUTH == 0 && RB_EAST == 1, "DualSense face bit order");
+    const int cross = ps5_cross_select();
+    const int gameplay = ps5_gameplay_input();
+    static const struct { u32 mask; int button; } buttons[] = {
+        {PAD_CROSS, RB_SOUTH}, {PAD_CIRCLE, RB_EAST}, {PAD_SQUARE, RB_WEST}, {PAD_TRIANGLE, RB_NORTH},
+        {PAD_OPTIONS, RB_START}, {PAD_TOUCH_PAD, RB_BACK}, {PAD_TOUCH_PAD, RB_TOUCHPAD},
+        {PAD_L1, RB_LEFT_SHOULDER}, {PAD_R1, RB_RIGHT_SHOULDER}, {PAD_L3, RB_LEFT_STICK}, {PAD_R3, RB_RIGHT_STICK},
+        {PAD_UP, RB_DPAD_UP}, {PAD_DOWN, RB_DPAD_DOWN}, {PAD_LEFT, RB_DPAD_LEFT}, {PAD_RIGHT, RB_DPAD_RIGHT},
+    };
+    struct pad first = {0};
+    pad_poll(&first);
+    u32 connected = pad_players();
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < PAD_PLAYERS; ++i) {
+        Dev *d = &devs[i];
+        if (!(connected & (1u << i))) {
+            d->used = 0;
+            previous_buttons[i] = 0;
+            gates[i] = (SsuFaceGate){0};
+            continue;
+        }
+        struct pad p = first;
+        if (i && !pad_player(i, &p)) continue;
+        if (!d->used) {
+            memset(d, 0, sizeof *d);
+            d->used = 1;
+            d->xinput = d->slot = i; /* The console assigns each signed-in user a stable slot. */
+            snprintf(d->name, sizeof d->name, "DualSense %d", i + 1);
+            snprintf(d->type, sizeof d->type, "dualsense");
+            snprintf(d->guid, sizeof d->guid, "ps5-dualsense-%d", i);
+            dev_configure(d, NULL);
+            log_connect(d);
+        }
+        Raw raw = {0};
+        for (unsigned j = 0; j < sizeof buttons / sizeof *buttons; ++j)
+            if (p.held & buttons[j].mask) raw.buttons |= 1u << buttons[j].button;
+        raw.axis[RA_LEFTX] = (i32)(p.left_x * 32767);
+        raw.axis[RA_LEFTY] = (i32)(p.left_y * 32767);
+        raw.axis[RA_RIGHTX] = (i32)(p.right_x * 32767);
+        raw.axis[RA_RIGHTY] = (i32)(p.right_y * 32767);
+        raw.axis[RA_LEFT_TRIGGER] = (i32)(p.l2 * 32767);
+        raw.axis[RA_RIGHT_TRIGGER] = (i32)(p.r2 * 32767);
+        dev_state(d, &raw, &fresh[i]);
+        PadState *sample = &fresh[i];
+        sample->menu_buttons = cross ? ps5_navigation(sample->buttons, raw.buttons) : sample->buttons;
+        sample->game_buttons = cross && !sample->gc
+            ? ps5_game_buttons(&gates[i], sample->buttons, raw.buttons, gameplay)
+            : sample->buttons;
+        if (trace && previous_buttons[i] != p.held) {
+            fprintf(stderr, "[input] PS5 player %d buttons %#x mapped to %#llx\n", i + 1, p.held,
+                    (unsigned long long)fresh[i].buttons);
+            previous_buttons[i] = p.held;
+        }
+        dev_info(d, &raw, &info[i]);
+        snprintf(names[i], sizeof names[i], "%s", d->name);
+        u16 low, high;
+        if (rumble_due(d, now, &low, &high))
+            pad_player_vibrate(i, low / 65535.0f, high / 65535.0f);
+    }
+}
+#endif
+
 /* ---- XInput, when SDL3 is missing ------------------------------------------------------ */
 typedef struct { WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; } XPad;
 typedef struct { DWORD packet; XPad pad; } XState;
@@ -2150,6 +2222,11 @@ static DWORD WINAPI input_thread(LPVOID unused) {
     (void)unused;
     SetThreadDescription(GetCurrentThread(), L"input");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#ifdef __PROSPERO__
+    const int sdl = 0;
+    const int trace_input = getenv("SSBU_LAT_TRACE") != NULL;
+    pad_open();
+#else
     HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
     usb_ignore = padusb_start();
@@ -2162,12 +2239,18 @@ static DWORD WINAPI input_thread(LPVOID unused) {
     pad_sdl_lock(0);
     int xinput = !sdl && xinput_start();
     if (!sdl && !xinput && !usb_ignore && !ble_on) { fprintf(stderr, "[input] no SDL and no XInput: keyboard only\n"); return 0; }
+#endif
     for (;;) {
         PadState fresh[PAD_SLOTS] = {0};
         char names[PAD_SLOTS][48] = {{0}};
         static PadInfo info[PAD_SLOTS];
         memset(info, 0, sizeof info);
         if (InterlockedExchange(&reload_asked, 0)) { pad_sdl_lock(1); config_reload(sdl); pad_sdl_lock(0); }
+#ifdef __PROSPERO__
+        dualsense_poll(fresh, names, info, trace_input);
+        publish(fresh, names, info);
+        Sleep(4);
+#else
         if (sdl) { pad_sdl_lock(1); sdl_poll(fresh, names, info); pad_sdl_lock(0); }
         else if (xinput) xinput_poll(fresh, names, info);
         if (usb_ignore) usb_poll(fresh, names, info);
@@ -2176,6 +2259,7 @@ static DWORD WINAPI input_thread(LPVOID unused) {
         LARGE_INTEGER due = {.QuadPart = -10000};   /* 1 ms */
         if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, 50);
         else Sleep(1);
+#endif
     }
 }
 

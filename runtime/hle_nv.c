@@ -24,6 +24,9 @@
 #include <stdlib.h>
 
 #include "host.h"
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+#include "ps5/frame_profile.h"
+#endif
 u64 rb_gpu_ns(void);   /* (gpu.c: rt_now_ns, or the fixed clock in a rollback fight, SSBU_RB) */
 #include "gpu.h"
 #include "gpu_backend.h"   /* (gfx_gpu_unmapped, gfx_guest_unmapped) */
@@ -46,6 +49,9 @@ DWORD nv_lock_owner(void) { return __atomic_load_n(&lock_made, __ATOMIC_ACQUIRE)
 /* ---- shared GPU state ------------------------------------------------------------ */
 NvMap gpu_maps[NVMAP_MAX];
 u32 gpu_syncpt_min[SYNCPT_MAX], gpu_syncpt_max[SYNCPT_MAX];
+u32 gpu_syncpt_read(u32 id) {
+    return id < SYNCPT_MAX ? gpu_syncpt_load(&gpu_syncpt_min[id]) : 0;
+}
 /* GPU virtual memory: a two-level page table of 4 KB pages over the 40-bit address space,
  * each entry the guest address the page maps to (0: unmapped). Mappings are remembered by
  * their start so that an unmap knows its size. */
@@ -55,7 +61,8 @@ u32 gpu_syncpt_min[SYNCPT_MAX], gpu_syncpt_max[SYNCPT_MAX];
 static u64 *page_dir[TOP_COUNT];
 static struct { u64 va, size; } *map_sizes;
 static u32 map_count, map_cap, next_handle = 1, next_syncpoint = 20;
-static u64 next_va = 0x100000000ull;   /* bump allocator for VA requests without a fixed address */
+#define FIRST_ALLOC_VA 0x100000000ull
+static u64 next_va = FIRST_ALLOC_VA;   /* bump allocator for VA requests without a fixed address */
 
 /* ---- (0.5.4) SSBU_NV_GUARD: the list of mappings checked, sync point ids kept in range ----
  * Crash reports of 0.5.1 and 0.5.2 (the main thread as a match ends, also with no mods): an UnmapBuffer
@@ -121,9 +128,19 @@ static int gpu_memory_overlaps(u64 addr, u64 size) {
 /* The kernel is about to decommit guest memory [addr, addr + size). If the GPU may read it,
  * queued GPU work runs first, and the renderer lets go of what it made from it: nothing may
  * read that memory once it is gone (the graphics driver crashed doing so). */
+static void unmap_drain(void) {
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    u64 start = rt_now_ns();
+#endif
+    gpu_queue_drain();
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    u64 end = rt_now_ns();
+    if (end >= start) ps5_profile_unmap(end - start);
+#endif
+}
 void gpu_memory_unmapping(u64 addr, u64 size) {
     if (!gpu_memory_overlaps(addr, size)) return;
-    gpu_queue_drain();
+    unmap_drain();
     gfx_guest_unmapped(addr, size);
 }
 
@@ -152,7 +169,7 @@ static void set_pages(u64 va, u64 size, u64 guest) {
         }
         u64 *entry = &(*leaf)[page & ((1u << LEAF_BITS) - 1)], now = guest ? guest + off : 0;
         if (*entry && *entry != now) {
-            if (!hi && gpu_threaded()) { gpu_queue_drain(); gpu_stat_drains++; }
+            if (!hi && gpu_threaded()) { unmap_drain(); gpu_stat_drains++; }
             if (!hi) lo = va + off;
             hi = va + off + (1u << PAGE_BITS);
         }
@@ -338,7 +355,7 @@ static u32 address_space(u32 nr, u64 a, u32 request) {
     case 0x09: return NV_OK;                                              /* AllocAsEx / InitializeEx */
     case 0x14: {                                                          /* Remap: entries of 0x14 bytes */
         u32 n = ((request >> 16) & 0x3FFF) / 0x14;
-        if (gpu_threaded()) { gpu_queue_drain(); gpu_stat_drains++; }      /* (queued work may still read what moves) */
+        if (gpu_threaded()) { unmap_drain(); gpu_stat_drains++; }      /* (queued work may still read what moves) */
         for (u32 i = 0; i < n; i++) {
             u64 e = a + 0x14ull * i;
             u32 handle = ld32(e + 4);
@@ -378,7 +395,7 @@ static u32 nvmap_new_handle(void) {
     }
     if (next_handle < limit) return next_handle++;
     if (!nvmap_nspare && nvmap_nfreed) {
-        if (gpu_threaded()) { gpu_queue_drain(); gpu_stat_drains++; }
+        if (gpu_threaded()) { unmap_drain(); gpu_stat_drains++; }
         static int told;
         if (!told++) fprintf(stderr, "nvdrv: all %u nvmap handles used once: reusing the %u the game has freed\n",
                              limit - 1, nvmap_nfreed);
@@ -463,15 +480,16 @@ static u32 submit(u32 fd, u64 a, u64 entries, u32 count) {
     return NV_OK;
 }
 
-static u32 channel(u32 fd, u32 group, u32 nr, u64 a, u32 request, u64 in, u64 in_size) {
+typedef u32 (*SubmitFifo)(u32 fd, u64 header, u64 entries, u32 count);
+static u32 channel(u32 fd, u32 group, u32 nr, u64 a, u32 request, u64 in, u64 in_size, SubmitFifo submit_fifo) {
     if (group == 0x48) switch (nr) {
     case 0x01: case 0x03: case 0x0B: case 0x0C: case 0x0D: case 0x1D: case 0x09:
         return NV_OK;   /* fd, timeout, zcull, notifier, priority, timeslice, object */
     case 0x08: {   /* SubmitGpfifo: entries follow the 0x18-byte header */
         u32 count = ld32(a + 8);
-        return submit(fd, a, in && in_size ? in : a + 0x18, count);
+        return submit_fifo(fd, a, in && in_size ? in : a + 0x18, count);
     }
-    case 0x1B: return submit(fd, a, in, ld32(a + 8));                     /* SubmitGpfifo, entries inline */
+    case 0x1B: return submit_fifo(fd, a, in, ld32(a + 8));                /* SubmitGpfifo, entries inline */
     case 0x1A:                                                            /* AllocGpfifoEx2 */
         /* 0x20 bytes: {num_entries, num_jobs, flags, fence{id, value}, reserved[3]}. The game's
          * driver zeroes +12..+31 and reads the fence back from +12 / +16 (sdk 13.0.5, the call at
@@ -532,7 +550,7 @@ static u32 ioctl(u32 fd, u32 request, u64 a, u64 in, u64 in_size, u64 out, u64 o
     case DEV_CTRL_GPU: r = ctrl_gpu(nr, a, request, out, out_size); break;
     case DEV_AS: r = address_space(nr, a, request); break;
     case DEV_NVMAP: r = nvmap(nr, a, request); break;
-    case DEV_CHANNEL: r = channel(fd, group, nr, a, request, in, in_size); break;
+    case DEV_CHANNEL: r = channel(fd, group, nr, a, request, in, in_size, submit); break;
     case DEV_HOST1X: r = host1x(fd, group, nr, a, request); break;
     default: warn_once("unknown device", request); r = NV_OK;
     }

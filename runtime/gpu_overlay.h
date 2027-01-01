@@ -2,6 +2,7 @@
  * presented frame (gpu_overlay.c); and the settings menu's drawing (gpu_menu.c). */
 #pragma once
 #ifndef __APPLE__   /* (macOS: the Metal renderer's overlay, macos/gpu_metal_overlay.m, has the ovl_ calls below) */
+#ifndef __PROSPERO__
 #include <d3d11.h>
 
 /* Called once per presented frame, after the picture is in rtv (at x, y, w x h): notes the
@@ -10,6 +11,10 @@
  * overlay (menu_draw). Leaves the pipeline state changed. */
 void overlay_present(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned x, unsigned y, unsigned w,
                      unsigned h, int show, const char *detail);
+#else
+/* Measured at successful Vulkan presents, including delays on held frames. */
+void overlay_present_interval(unsigned long long ns);
+#endif
 
 /* A message in the middle of the picture, over the game and the overlay: text (NULL or "" clears
  * it) and, when progress is 0..1, a bar under it. The renderer sets it each frame while the
@@ -38,6 +43,9 @@ void ovl_rect(float x, float y, float w, float h, unsigned color);
 /* A four-cornered shape: its corners in order around it (x, y pairs: top left, top right, bottom right, bottom left). */
 void ovl_quad(const float p[8], unsigned color);
 void ovl_quad_soft(const float p[8], unsigned color); /* ovl_quad with a 1-pixel feather on slanted edges */
+#ifdef __PROSPERO__
+float ovl_mod_glyph(float x, float y, float px, unsigned color, int title, unsigned cp);   /* (the PS5 mods page's) */
+#endif
 float ovl_text(float x, float y, float size, unsigned color, const char *s);
 /* A part of a picture (the news post's card, gpu_menu.c): its pixels (sx, sy, sw x sh) in (x, y, dw x dh), under everything
  * else drawn this frame; one picture a frame, up to OVL_IMAGE_PARTS parts of it, drawn in order. rgba is w x h RGBA bytes

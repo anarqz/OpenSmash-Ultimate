@@ -14,20 +14,18 @@
 #include <string.h>
 #include <stdarg.h>
 
-#include "ipc.h"
+#include "vi_display.h"
 #include "present.h"
 #include "display.h"
 #include "gpu.h"   /* (gpu_queue_mark / gpu_queue_wait) */
+#ifdef __PROSPERO__
+#include "ps5/frame_profile.h"
+#endif
 #include "input_seq.h"
 #include "frame_hooks.h"   /* (SSBU_LAT_TRACE: the game's frame ends) */
 
 void test_fight_presented(void);   /* (hle_fight_test.c) SSBU_DEBUG_END's count of fight frames */
 
-#define DISPLAY_ID 1
-#define LAYER_ID 1
-#define BINDER_ID 1
-#define WIDTH 1920
-#define HEIGHT 1080
 #define SLOTS 64
 _Static_assert(SLOTS <= 64, "the slot masks (freemask, ll_held) are u64");
 
@@ -44,7 +42,7 @@ static struct {
     u32 buffer_event, vsync_event;
     CONDITION_VARIABLE freed, queued;   /* (queued: SSBU_SPEED's consumer waits on it, and rollback's catch-up frames) */
     SRWLOCK lock;
-    int started;
+    volatile LONG started;
     u64 frames;
 } queue = {.lock = SRWLOCK_INIT};
 
@@ -214,36 +212,87 @@ static int vi_ready_active(void) {
     if (ready_grace > 0) { ready_grace--; return 1; }
     return 0;
 }
+#ifdef __PROSPERO__
+/* A battle frame can miss the first queue check by a fraction of a tick.
+ * Only wait for a buffer the game has already taken. The producer signals
+ * under queue.lock. This time comes out of the existing readiness budget. */
+static int ps5_waiting_for_buffer;
+static int ps5_late_arrival;
+static int ps5_late_buffer(int allowed, LARGE_INTEGER *start) {
+    if (!allowed || ready_poll_ms < 2.0) return -1;
+    int drawing = 0;
+    for (int i = 0; i < SLOTS; ++i) {
+        if (queue.slots[i].state == QUEUED) return -1;
+        if (queue.slots[i].state == DEQUEUED) drawing = 1;
+    }
+    if (!drawing) return -1;
+    ps5_waiting_for_buffer = 1;
+    QueryPerformanceCounter(start);
+    queue_holder = 0;
+    SleepConditionVariableSRW(&queue.queued, &queue.lock, 2, 0);
+    queue_held_since = GetTickCount64();
+    queue_holder = GetCurrentThreadId();
+    ps5_waiting_for_buffer = 0;
+    int oldest = -1;
+    for (int i = 0; i < SLOTS; ++i)
+        if (queue.slots[i].state == QUEUED && (oldest < 0 || queue.slots[i].queued_at < queue.slots[oldest].queued_at)) oldest = i;
+    return oldest;
+}
+#endif
 static int vi_ready_skip(void) {
     vi_ready_waited = 0;
     ready_init();
     if (!ready_on) return 0;
     if (!vi_ready_active()) return 0;
+#ifdef __PROSPERO__
+    int game_fight_on(void);
+    int battle_frame = rb_fast <= 0 && game_fight_on();
+    LARGE_INTEGER arrival = {0};
+#endif
     queue_lock();
     int oldest = -1;
     for (int i = 0; i < SLOTS; i++)
         if (queue.slots[i].state == QUEUED && (oldest < 0 || queue.slots[i].queued_at < queue.slots[oldest].queued_at)) oldest = i;
+#ifdef __PROSPERO__
+    if (oldest < 0) oldest = ps5_late_buffer(battle_frame, &arrival);
+    ps5_late_arrival = oldest >= 0 && arrival.QuadPart;
+#endif
     u64 at = oldest >= 0 ? queue.slots[oldest].queued_at : 0;
     queue_unlock();
     if (oldest < 0) return 0;
     if (vi_slot_drawn(oldest)) return 0;
     LARGE_INTEGER f, q0, q; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
+#ifdef __PROSPERO__
+    if (arrival.QuadPart) q0 = arrival;
+#endif
     for (;;) {
         if (vi_slot_drawn(oldest)) {
             QueryPerformanceCounter(&q);
             vi_ready_waited = q.QuadPart - q0.QuadPart;
             return 0;
         }
-        if (rt_now_ns() - at > 50000000ull) {
+        u64 age = rt_now_ns() - at;
+        if (age > 50000000ull) {
             QueryPerformanceCounter(&q);
             vi_ready_waited = q.QuadPart - q0.QuadPart;
             return 0;   /* (never hold a picture back for long) */
         }
         QueryPerformanceCounter(&q);
-        if ((double)(q.QuadPart - q0.QuadPart) * 1000.0 / (double)f.QuadPart >= ready_poll_ms) {
+        double waited_ms = (double)(q.QuadPart - q0.QuadPart) * 1000.0 / (double)f.QuadPart;
+        if (waited_ms >= ready_poll_ms) {
             vi_ready_waited = q.QuadPart - q0.QuadPart;
             return 1;
         }
+#ifdef __PROSPERO__
+        /* Polling the queue lock constantly contends with the worker that
+         * must publish the frame. Sleep only for a known, pending job. */
+        u64 mark = ready_mark[oldest];
+        u32 ms = ps5_progress_wait_ms(ready_poll_ms - waited_ms, age);
+        if (mark && ms) {
+            gpu_queue_wait_progress(mark, ms);
+            continue;
+        }
+#endif
         SwitchToThread();
     }
 }
@@ -711,6 +760,13 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
             if (woken) { queue_unlock(); continue; }
         }
         queue_unlock();
+#ifdef __PROSPERO__
+        if (!fast && oldest >= 0 && ps5_late_arrival) ps5_display_late_frame();
+        ps5_late_arrival = 0;
+        if (!fast && (oldest < 0 || vi_ready_waited > 0))
+            ps5_display_wait(oldest < 0 && !not_drawn, not_drawn,
+                             vi_ready_waited > 0 && ll_freq ? (uint64_t)vi_ready_waited * 1000000ull / ll_freq : 0);
+#endif
         if (ll_prev_release && draw_mark && ll_freq && ready_on > 0) {
             i64 dq = gpu_queue_done_qpc(draw_mark);
             if (dq > ll_prev_release && dq - ll_prev_release < ll_freq) {
@@ -758,9 +814,8 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
     }
 }
 
-static void start(void) {
-    if (queue.started) return;
-    queue.started = 1;
+static BOOL CALLBACK start_queue(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)once; (void)param; (void)context;
     InitializeConditionVariable(&queue.freed);
     InitializeConditionVariable(&queue.queued);
     queue.buffer_event = kernel_create_event();
@@ -772,7 +827,16 @@ static void start(void) {
     report_draws = input_seq_on();
     lat_open();
     if (speed_mode) fprintf(stderr, "[display] SSBU_SPEED=%g: one refresh per frame shown and none without one, %s\n", speed, speed > 0 ? "paced at n x 60 a second" : "uncapped");
-    CreateThread(NULL, 0, vsync_thread, NULL, 0, NULL);
+    HANDLE thread = CreateThread(NULL, 0, vsync_thread, NULL, 0, NULL);
+    if (!thread) rt_fatal("Could not start the display's vertical refresh thread (error %lu)", (unsigned long)GetLastError());
+    CloseHandle(thread);
+    InterlockedExchange(&queue.started, 1);
+    return TRUE;
+}
+
+static void start(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, start_queue, NULL, NULL);
 }
 
 /* (rollback build, M2) The buffer queue's slot states for a savestate. The game's memory says which
@@ -798,7 +862,7 @@ void *vi_rb_save(void) {
  * thread - is never shown. Waits up to wait_ms (0: not at all) for the vsync thread to take it, asleep on the queue's
  * "freed" (take_oldest_held wakes it). 1: still queued at the end (the picture is lost), 0: taken or none queued. */
 int vi_ra_before_load(int wait_ms, double *waited_ms) {
-    if (!queue.started) return 0;
+    if (!InterlockedCompareExchange(&queue.started, 0, 0)) return 0;
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
     LONG64 t0 = qpc_now();
     int queued;
@@ -852,7 +916,7 @@ void vi_rb_load(const void *p) {
     if (rb_vi_catchup())
         for (int i = 0; i < SLOTS; i++) if (queue.slots[i].state == QUEUED || queue.slots[i].state == ACQUIRED) queue.slots[i].state = FREE;
     queue_unlock();
-    if (queue.started) { kernel_signal_event(queue.buffer_event); WakeAllConditionVariable(&queue.freed); }
+    if (InterlockedCompareExchange(&queue.started, 0, 0)) { kernel_signal_event(queue.buffer_event); WakeAllConditionVariable(&queue.freed); }
 }
 
 /* ---- parcels --------------------------------------------------------------------- */
@@ -881,7 +945,7 @@ static u32 parcel_out(Out *o, u64 dst, u64 cap) {
 static void queue_output(Out *o) {   /* QueueBufferOutput: width, height, transform hint, pending */
     u32 pending = 0;
     for (int i = 0; i < SLOTS; i++) pending += queue.slots[i].state == QUEUED;
-    w32(o, WIDTH); w32(o, HEIGHT); w32(o, 0); w32(o, pending);
+    w32(o, VI_WIDTH); w32(o, VI_HEIGHT); w32(o, 0); w32(o, pending);
 }
 
 static void transact(u32 code, In *in, Out *out, Cpu *c) {
@@ -894,17 +958,24 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
         queue_output(out);
         w32(out, 0);
         kernel_signal_event(queue.buffer_event);
+#ifdef __PROSPERO__
+        fprintf(stderr, "[vi] Game connected to the display queue (buffer event %#x)\n", queue.buffer_event);
+#endif
         break;
     case DISCONNECT: case SET_BUFFER_COUNT: case ALLOCATE_BUFFERS:
         w32(out, 0);
         break;
     case SET_PREALLOCATED_BUFFER: {
         u32 slot = rd32(in);
-        if (slot < SLOTS) {
+        if (slot < SLOTS && in->pos <= in->size) {
             Slot *s = &queue.slots[slot];
             s->buffer_size = in->size - in->pos < sizeof s->buffer ? in->size - in->pos : (u32)sizeof s->buffer;
             memcpy(s->buffer, in->d + in->pos, s->buffer_size);
             s->has_buffer = s->buffer_size >= 4 && *(u32 *)s->buffer != 0;
+#ifdef __PROSPERO__
+            if (s->has_buffer && !queue.frames)
+                fprintf(stderr, "[vi] Game registered display buffer %u (%u bytes)\n", slot, s->buffer_size);
+#endif
             s->state = FREE;
             vi_last_dq = vi_prev_dq = -1;   /* (the turn starts again from the lowest free one) */
             kernel_signal_event(queue.buffer_event);   /* a buffer is available */
@@ -938,10 +1009,17 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
          * pairs, -7..-10 ms of process CPU a frame in a rollback match.) */
         static int wait_ms = -1;
         if (wait_ms < 0) { const char *e = getenv("SSBU_VI_DEQUEUE_WAIT_MS"); wait_ms = e && *e ? (atoi(e) > 0 ? atoi(e) : 0) : 2; if (wait_ms > 20) wait_ms = 20; }
-        if (slot < 0 && wait_ms > 0) {
+        if (slot < 0 && wait_ms > 0
+#ifdef __PROSPERO__
+            && rb_fast <= 0   /* (no wait in a catch-up's frames) */
+#endif
+            ) {
             extern void (*kernel_pace_hook)(int phase);
             if (kernel_pace_hook) kernel_pace_hook(2);   /* (the bench: the wait for the display begins here) */
+            queue_holder = 0;
             SleepConditionVariableSRW(&queue.freed, &queue.lock, (DWORD)wait_ms, 0);
+            queue_held_since = GetTickCount64();
+            queue_holder = GetCurrentThreadId();
             freemask = 0; slot = -1;
             for (int i = 0; i < SLOTS; i++)
                 if (queue.slots[i].has_buffer && queue.slots[i].state == FREE) { freemask |= 1ull << i; if (slot < 0) slot = i; }
@@ -975,6 +1053,13 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
     case QUEUE_BUFFER: {
         u32 slot = rd32(in);
         if (slot < SLOTS) {
+#ifdef __PROSPERO__
+            static int first_queue = 1;
+            if (first_queue && queue.slots[slot].has_buffer) {
+                first_queue = 0;
+                fprintf(stderr, "[vi] Game queued its first registered display buffer (slot %u)\n", slot);
+            }
+#endif
             queue.slots[slot].state = QUEUED;
             queue.slots[slot].queued_at = rt_now_ns();
             ll_queued();
@@ -1003,7 +1088,11 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
                 queue.slots[slot].state = FREE;
                 queue.frames++;
                 fast_freed = 1;
-            } else if (speed_mode || rb_fast > 0) WakeConditionVariable(&queue.queued);
+            } else if (speed_mode || rb_fast > 0
+#ifdef __PROSPERO__
+                       || ps5_waiting_for_buffer
+#endif
+                      ) WakeConditionVariable(&queue.queued);
         }
         queue_output(out);
         w32(out, 0);
@@ -1020,8 +1109,8 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
     case QUERY: {
         u32 what = rd32(in), value = 0;
         switch (what) {
-        case 0: case 6: value = WIDTH; break;
-        case 1: case 7: value = HEIGHT; break;
+        case 0: case 6: value = VI_WIDTH; break;
+        case 1: case 7: value = VI_HEIGHT; break;
         case 2: value = 1; break;      /* RGBA 8888 */
         case 3: value = 1; break;      /* minimum undequeued buffers */
         case 5: value = 1; break;      /* a surface */
@@ -1072,103 +1161,16 @@ static void binder(IpcObject *self, Ipc *ipc) {
     ipc_unknown(ipc, self);
 }
 
-/* ---- the display services -------------------------------------------------------- */
-/* The parcel naming the layer's binder object: a 0x28-byte flat binder (type, process,
- * 64-bit binder id, the relay service's name) at offset 0, listed in the object table so
- * Parcel::readStrongBinder accepts it. */
-static u32 native_window(u64 dst, u64 cap) {
-    u32 w[10] = {2, 1, BINDER_ID, 0, 0, 0, 0, 0, 0, 0};
-    memcpy(&w[6], "dispdrv", 8);
-    u32 total = 16 + sizeof w + 4;
-    if (!dst || cap < total) return 0;
-    u32 h[4] = {sizeof w, 16, 4, 16 + sizeof w};
-    memcpy(G2W(dst, 16), h, 16);
-    memcpy(G2W(dst + 16, sizeof w), w, sizeof w);
-    st32(dst + 16 + sizeof w, 0);   /* object table: the binder is at data offset 0 */
-    return total;
-}
-
-static void display_service(IpcObject *self, Ipc *ipc);
-
-static void root(IpcObject *self, Ipc *ipc) {
-    if (ipc->command <= 2) {   /* GetDisplayService, whichever root this is */
-        ipc_object(ipc, ipc_new_object("vi:IApplicationDisplayService", display_service, NULL));
-        return;
-    }
-    ipc_unknown(ipc, self);
-}
-
-static u32 native_window(u64 dst, u64 cap);
-
-static void sub_service(IpcObject *self, Ipc *ipc) {
-    switch (ipc->command) {
-    case 2010: IPC_PUSH(ipc, (u64)LAYER_ID); return;   /* CreateManagedLayer */
-    case 2012: {   /* CreateStrayLayer(flags, display) -> layer, native window parcel */
-        u64 size, b = ipc_out_buffer(ipc, 0, &size);
-        u32 n = native_window(b, size);
-        ipc_wrote(ipc, 0, n);
-        IPC_PUSH(ipc, (u64)LAYER_ID);
-        IPC_PUSH(ipc, (u64)n);
-        return;
-    }
-    case 3200: {   /* GetDisplayMode: width, height, refresh rate, mode */
-        u32 mode[4] = {WIDTH, HEIGHT, 0, 0};
-        f32 hz = 60.0f;
-        memcpy(&mode[2], &hz, 4);
-        ipc_push(ipc, mode, 16);
-        return;
-    }
-    }
-    if (ipc->command < 2000 || ipc->command >= 9000) ipc_unknown(ipc, self);
-    /* the rest are layer and display property setters: accepted */
-}
-
 static void display_service(IpcObject *self, Ipc *ipc) {
     start();
-    switch (ipc->command) {
-    case 100: case 103:   /* GetRelayService / GetIndirectDisplayTransactionService */
-        ipc_object(ipc, ipc_new_object("vi:IHOSBinderDriver", binder, NULL));
-        return;
-    case 101: ipc_object(ipc, ipc_new_object("vi:ISystemDisplayService", sub_service, NULL)); return;
-    case 102: ipc_object(ipc, ipc_new_object("vi:IManagerDisplayService", sub_service, NULL)); return;
-    case 1000: {   /* ListDisplays -> count; DisplayInfo { name[0x40]; bool; pad; u64 layers, width, height } */
-        u64 size, b = ipc_out_buffer(ipc, 0, &size);
-        if (b && size >= 0x60) {
-            memset(G2W(b, 0x60), 0, 0x60);
-            memcpy(G2W(b, 8), "Default", 8);
-            st8(b + 0x40, 1);
-            st64(b + 0x48, 1); st64(b + 0x50, WIDTH); st64(b + 0x58, HEIGHT);
-            ipc_wrote(ipc, 0, 0x60);
-        }
-        IPC_PUSH(ipc, (u64)1);
-        return;
-    }
-    case 1010: case 1011: IPC_PUSH(ipc, (u64)DISPLAY_ID); return;   /* OpenDisplay / OpenDefaultDisplay */
-    case 1020: case 1101: case 2021: case 2031: case 2101: return;   /* close / enable / close layer ... */
-    case 1102: IPC_PUSH(ipc, (u64)WIDTH); IPC_PUSH(ipc, (u64)HEIGHT); return;   /* GetDisplayResolution */
-    case 2020: {   /* OpenLayer(name, layer, applet) -> native window parcel */
-        u64 size, b = ipc_out_buffer(ipc, 0, &size);
-        u32 n = native_window(b, size);
-        ipc_wrote(ipc, 0, n);
-        IPC_PUSH(ipc, (u64)n);
-        return;
-    }
-    case 2030: {   /* CreateStrayLayer(flags, display) -> layer, native window parcel */
-        u64 size, b = ipc_out_buffer(ipc, 0, &size);
-        u32 n = native_window(b, size);
-        ipc_wrote(ipc, 0, n);
-        IPC_PUSH(ipc, (u64)LAYER_ID);
-        IPC_PUSH(ipc, (u64)n);
-        return;
-    }
-    case 2102: IPC_PUSH(ipc, (u64)ipc_u32(ipc, 0)); return;   /* ConvertScalingMode */
-    case 5202: case 5203: ipc_copy_handle(ipc, queue.vsync_event); return;   /* GetDisplayVsyncEvent */
-    }
-    ipc_unknown(ipc, self);
+    if (vi_display_command(ipc, binder)) return;
+    if (ipc->command == 5202 || ipc->command == 5203)
+        ipc_copy_handle(ipc, queue.vsync_event);
+    else
+        ipc_unknown(ipc, self);
 }
 
 IpcObject *service_vi(const char *name) {
-    if (!strcmp(name, "vi:u") || !strcmp(name, "vi:s") || !strcmp(name, "vi:m"))
-        return ipc_new_object(_strdup(name), root, NULL);
-    return NULL;
+    static ViRoot root = {display_service};
+    return vi_open_root(name, &root);
 }
