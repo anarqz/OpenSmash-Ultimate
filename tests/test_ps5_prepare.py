@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import io
+import os
 from pathlib import Path
 import runpy
 import struct
@@ -23,7 +24,8 @@ import update
 from ps5.backup_archives import expand_archives, seven_zip
 from ps5.game_revision import PENDING_VERIFICATION, require_verified_data
 from test_ps5_revisions import BUILD_TARGET, nso
-from build_main import main_inputs
+with mock.patch.dict(os.environ):   # (tools/ps5/build_module.py turns the store marks off for the PS5 scripts' process: not the tests')
+    from build_main import main_inputs
 
 
 class ArchiveInputs(unittest.TestCase):

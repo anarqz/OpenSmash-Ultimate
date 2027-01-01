@@ -125,7 +125,8 @@ class Ticket(unittest.TestCase):
 class Build(unittest.TestCase):
     def setUp(self):
         try:
-            import build_launcher
+            with patch.dict(os.environ):   # (tools/ps5/build_module.py's store marks off: the PS5 scripts' process, not the tests')
+                import build_launcher
         except ImportError as error:
             self.skipTest("build script imports: %s" % error)
         self.b = build_launcher

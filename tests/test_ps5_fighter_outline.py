@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tools/ps5/launcher"), str(ROOT / "tools/ps5"), str(ROOT / "tools")]
@@ -65,7 +66,8 @@ int rt_ps5_call_landing(Cpu *c, GuestFn *fn, u64 sp, u64 lp) {
                 src = compact_landing_calls(src) + helper
                 libpath = path / (kind + ".so")
                 if kit:
-                    from build_module import compiler
+                    with patch.dict(os.environ):   # (build_module's store marks off: the PS5 scripts' process, not the tests')
+                        from build_module import compiler
                     obj = path / (kind + ".o")
                     subprocess.run([*compiler(Path(kit)), "-O2", "-x", "c", "-c", "-", "-o", obj],
                                    input=src.encode(), check=True, capture_output=True)

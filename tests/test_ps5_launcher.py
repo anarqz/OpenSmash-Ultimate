@@ -598,7 +598,8 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(launch_setup.inspect_inputs(folder, check_prepared=False)[2], "Checking the update")
 
     def test_compile_neighbors_stay_inside_the_module_range_and_skip_import_stubs(self):
-        from check_startup import BootModule
+        with patch.dict(os.environ):   # (tools/ps5/build_module.py's store marks off: the PS5 scripts' process, not the tests')
+            from check_startup import BootModule
 
         module = BootModule.__new__(BootModule)
         module.base = 0x100000
@@ -631,7 +632,8 @@ class LauncherTests(unittest.TestCase):
         self.assertCountEqual(visits, [0, 0x20, 0x30])
 
     def test_startup_image_binds_the_main_module_and_preserves_weak_imports(self):
-        from check_startup import image_for_check
+        with patch.dict(os.environ):   # (as above)
+            from check_startup import image_for_check
 
         module = SimpleNamespace(name="sdk", base=0x4000, file=SimpleNamespace(
             image=bytearray(32), mem_end=48,

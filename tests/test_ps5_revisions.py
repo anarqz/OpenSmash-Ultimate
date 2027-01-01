@@ -7,10 +7,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/ps5"))
-from build_main import main_inputs
+with mock.patch.dict(os.environ):   # (tools/ps5/build_module.py turns the store marks off for the PS5 scripts' process: not the tests')
+    from build_main import main_inputs
 from game_revision import (BUILD_TARGET, OLDER_BASE, PENDING_VERIFICATION, REVISIONS,
                            select_revision, staged_updates, target_update)
 
