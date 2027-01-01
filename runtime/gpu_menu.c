@@ -1798,7 +1798,9 @@ static void build(void)
 #ifdef __PROSPERO__
         { /* (the network this start plays on: services.py's home sets SSU_ONLINE_NETWORK once, before the game) */
             const char *network = getenv("SSU_ONLINE_NETWORK");
-            int infinity = network && !strcmp(network, "infinity"), offline = network && !strcmp(network, "offline");
+            /* (Infinity unless the launcher named another: SmashMP's own network is the default) */
+            int offline = network && !strcmp(network, "offline");
+            int infinity = !offline && !(network && !strcmp(network, "opensmash"));
             r = add(R_PS5_NETWORK, K_ACTION, W_RESTART, "Online network",
                     "Where SSU plays online: the OpenSmash servers with an OpenSmash account, Infinity with an Infinity account "
                     "(you sign in with your phone), or Offline. Close and reopen SSU from PS5 Home to switch. "

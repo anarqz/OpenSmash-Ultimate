@@ -719,9 +719,9 @@ class App:
         c = self.card()
         for i, t in enumerate((f"Open {name} on the PS5. The first start builds the game from your files: that takes a long time. "
                                "Later starts are quick.",
-                               "To play on SmashMP's server, click the touchpad in the game, choose Server, then Infinity, and "
-                               "sign in there: scan the QR code with your phone and say yes on it.",
-                               "Then close the game, start it again and select Online."), 1):
+                               "To play online on SmashMP's server (Infinity, the default), click the touchpad in the game and "
+                               "sign in: scan the QR code with your phone and say yes on it.",
+                               "Then select Online."), 1):
             r = tk.Frame(c, bg=CARD)
             r.pack(fill="x", pady=5)
             tk.Label(r, text=str(i), bg=CARD, fg=ACCENT, font=(FONT, 14, "bold"), width=2).pack(side="left", anchor="n")

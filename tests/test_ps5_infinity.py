@@ -333,7 +333,30 @@ class Network(unittest.TestCase):
         """(title, rows, hint) of the dialogs shown that had rows."""
         return [call.args[:3] for call in self.native.choose.call_args_list if call.args[1]]
 
-    def test_opensmash_by_default_and_unchanged(self):
+    def test_infinity_by_default(self):
+        self.files["session"] = "saved"   # (an OpenSmash account kept on this PS5 does not choose the network)
+        self.infinity.state = inf.SIGNED_IN
+        self.assertEqual(self.s.network(), "infinity")
+        self.assertEqual(self.s.playing(), "infinity")   # (also before home() names it)
+        self.assertEqual(self.s.home(4), "online")
+        self.assertEqual(os.environ["SSU_ONLINE_NETWORK"], "infinity")
+        self.assertEqual(self.infinity.calls, [("open", inf.VERSION)])
+        self.written.assert_called_once_with(self.s.ACCOUNT, TICKET)
+        self.s.get_ticket.assert_not_called()
+        self.assertNotIn("online_network.txt", self.files)   # (a default, not a choice written for the player)
+
+    def test_opensmash_by_default_without_the_infinity_sdk(self):
+        self.files["session"] = "saved"
+        with patch.dict(sys.modules, {"_infinity_io": None}):
+            self.assertEqual(self.s.network(), "opensmash")
+            self.assertEqual(self.s.playing(), "opensmash")
+            self.assertEqual(self.s.home(4), "online")
+        self.assertEqual(os.environ["SSU_ONLINE_NETWORK"], "opensmash")
+        self.s.get_ticket.assert_called_once_with("saved")
+        self.assertEqual(self.infinity.calls, [])
+
+    def test_opensmash_chosen_is_unchanged(self):
+        self.files["online_network.txt"] = "opensmash"
         self.files["session"] = "saved"
         self.assertEqual(self.s.home(4), "online")
         self.assertEqual(os.environ["SSU_ONLINE_NETWORK"], "opensmash")
@@ -505,12 +528,13 @@ class Network(unittest.TestCase):
         self.assertIn("Online play is off", self.native.choose.call_args.args[2])
 
     def test_choosing_a_network_is_saved_for_the_next_launch(self):
+        self.files["online_network.txt"] = "opensmash"
         self.s.home(4)
-        self.native.choose.side_effect = [(self.s.X, 1), (self.s.X, 0)]
+        self.native.choose.side_effect = [(self.s.X, 0), (self.s.X, 0)]
         self.assertTrue(self.s.in_game("network"))
         self.assertEqual(self.files["online_network.txt"], "infinity\n")
         title, rows = self.native.choose.call_args_list[0].args[:2]
-        self.assertEqual(rows, ["OpenSmash servers    (chosen)", "Infinity", "Offline", "Back"])
+        self.assertEqual(rows, ["Infinity", "OpenSmash servers    (chosen)", "Offline", "Back"])
         self.assertEqual(os.environ["SSU_ONLINE_NETWORK"], "opensmash")  # (this launch keeps its network)
 
     def test_no_infinity_in_a_build_without_the_library(self):
@@ -552,6 +576,7 @@ class Network(unittest.TestCase):
 
     # ---- The overlay (the touchpad): the server and the sign-in, for the Online tile to play with ----
     def test_online_tile_never_opens_the_browser(self):
+        self.files["online_network.txt"] = "opensmash"
         self.assertEqual(self.s.home(4), "ready")
         self.assertFalse(self.s.in_game("online"))
         title, rows, hint = self.dialogs()[0]
@@ -562,6 +587,7 @@ class Network(unittest.TestCase):
         self.s.get_ticket.assert_not_called()
 
     def test_opensmash_sign_in_is_the_overlays_and_the_tile_then_plays(self):
+        self.files["online_network.txt"] = "opensmash"
         self.assertEqual(self.s.home(4), "ready")
         self.s.signin.return_value = "new"
         self.presses(ACCOUNT_ROW)
@@ -573,6 +599,7 @@ class Network(unittest.TestCase):
         self.s.signin.assert_called_once()
 
     def test_saved_opensmash_session_goes_online_from_the_tile(self):
+        self.files["online_network.txt"] = "opensmash"
         self.assertEqual(self.s.home(4), "ready")
         self.files["session"] = "saved"   # (signed in on the overlay of a launch that could not go online, say)
         self.assertTrue(self.s.in_game("online"))
@@ -581,6 +608,7 @@ class Network(unittest.TestCase):
         self.s.signin.assert_not_called()
 
     def test_overlay_says_where_the_player_stands(self):
+        self.files["online_network.txt"] = "opensmash"
         self.files["session"] = "saved"
         self.assertEqual(self.s.home(4), "online")
         self.assertTrue(self.s.in_game("overlay"))
@@ -588,10 +616,11 @@ class Network(unittest.TestCase):
                                                            "Back to the game"], "You are online on OpenSmash servers.")])
 
     def test_another_server_is_chosen_and_signed_in_to_for_the_next_launch(self):
+        self.files["online_network.txt"] = "opensmash"
         self.files["session"] = "saved"
         self.assertEqual(self.s.home(4), "online")
         # Server, Infinity, its notice; then the account row: the phone page; its notice.
-        self.presses((self.s.X, 0), (self.s.X, 1), (self.s.X, 0), ACCOUNT_ROW, (self.s.X, 0))
+        self.presses((self.s.X, 0), (self.s.X, 0), (self.s.X, 0), ACCOUNT_ROW, (self.s.X, 0))
         self.assertTrue(self.s.in_game("overlay"))   # (still online on OpenSmash)
         self.assertEqual(self.files["online_network.txt"], "infinity\n")
         dialogs = self.dialogs()

@@ -118,7 +118,7 @@ def activate(refresh):
 
 def playing():
     """The network this launch plays on (home chose it once: the game reads its lobby at start)."""
-    return os.environ.get("SSU_ONLINE_NETWORK", "opensmash")
+    return os.environ.get("SSU_ONLINE_NETWORK", default_network())
 
 
 def session_online():
@@ -197,7 +197,7 @@ def opensmash_account_page():
 # ---- Online network: the OpenSmash servers, Infinity or none -------------------------------------------------------
 # Each PS5 user picks one in the overlay (the touchpad) or in Settings > Online (the "network" page); it takes effect at
 # the next launch, since the game reads its lobby once. home() names the one in use in SSU_ONLINE_NETWORK for the settings menu.
-NETWORKS = (("opensmash", "OpenSmash servers"), ("infinity", "Infinity"), ("offline", "Offline"))
+NETWORKS = (("infinity", "Infinity"), ("opensmash", "OpenSmash servers"), ("offline", "Offline"))
 NETWORK_FILE = "online_network.txt"
 _local_reason = ""  # why this launch plays locally, when the chosen network could not be reached
 _infinity = {}      # "io": _infinity_io once started, "server": the SmashMP server of Infinity's list
@@ -224,12 +224,17 @@ def infinity_io():
         return None
 
 
+def default_network():
+    """Infinity, SmashMP's own network; OpenSmash only in a build without the Infinity SDK."""
+    return "infinity" if infinity_io() is not None else "opensmash"
+
+
 def network():
-    """This PS5 user's network: OpenSmash unless they chose another (Infinity only in a build that has it)."""
+    """This PS5 user's network: Infinity unless they chose another (Infinity only in a build that has it)."""
     chosen = read_private(NETWORK_FILE) if ACCOUNT else ""
     if chosen == "infinity" and infinity_io() is None:
         return "opensmash"
-    return chosen if chosen in dict(NETWORKS) else "opensmash"
+    return chosen if chosen in dict(NETWORKS) else default_network()
 
 
 def choose_network():

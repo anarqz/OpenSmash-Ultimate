@@ -41,9 +41,9 @@ python -IS tools/ps5/verify_mod_bundle.py "$out"
 
 Only `$out/PPSA96505/` belongs in the player ZIP. The files one level up are developer intermediates. Build the release from the clean output folder. An installed copy can contain private files, game data or generated code and must stay on the player's system.
 
-### Playing on Infinity (optional)
+### Playing on Infinity (the default network)
 
-SSU can also play on [Infinity](https://github.com/anarqz/infinity-sdk)'s SmashMP server, as Infinity Launcher does on a PC. The player signs in with their phone, by QR code. The build needs the Infinity SDK's PS5 library. Build it into the same output folder, then name it with `--infinity-lib`:
+SSU plays on [Infinity](https://github.com/anarqz/infinity-sdk)'s SmashMP server by default, as Infinity Launcher does on a PC. The player signs in with their phone, by QR code. The build needs the Infinity SDK's PS5 library. Build it into the same output folder, then name it with `--infinity-lib`:
 
 ```sh
 python3 ../infinity-sdk/ps5/build.py make --sdk "$PS5_PAYLOAD_SDK" --target-dir "$out/infinity"
@@ -53,13 +53,13 @@ python tools/ps5/build_launcher.py --kit "$KIT" \
   --infinity-lib "$out/infinity/x86_64-sie-ps5/ps5/libinfinity.a"
 ```
 
-`--sdk` is the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk), which the Infinity SDK builds against (it needs `rustup component add rust-src`). This pairing with BRPS64's kit has not been linked or run on a console yet. The SDK's build prints where `libinfinity.a` is. Without `--infinity-lib` the build is the same as before, and SSU offers the OpenSmash servers only. With it, `licenses/` also gets `Infinity-SDK.txt`, `Infinity-SDK-parts.txt` and `qrcodegen.txt`.
+`--sdk` is the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk), which the Infinity SDK builds against (it needs `rustup component add rust-src`). This pairing with BRPS64's kit has not been linked or run on a console yet. The SDK's build prints where `libinfinity.a` is. Without `--infinity-lib` the build is the same as before: SSU offers the OpenSmash servers only, and they are its default. With it, `licenses/` also gets `Infinity-SDK.txt`, `Infinity-SDK-parts.txt` and `qrcodegen.txt`.
 
 ### The online overlay (touchpad)
 
 Click the **touchpad** alone, outside a fight, to open **Online play** over the game, as MKWRecompMP's PS5 port does. It has everything that online play needs set up, and it is the only place a sign-in starts:
 
-- **Server** picks OpenSmash servers (the default), Infinity or Offline for the current PS5 user. The choice is saved in that user's account folder (`online_network.txt`). It takes effect at the next launch, because the game reads its lobby once at start. The overlay says so until then.
+- **Server** picks Infinity (the default), OpenSmash servers or Offline for the current PS5 user. The choice is saved in that user's account folder (`online_network.txt`). It takes effect at the next launch, because the game reads its lobby once at start. The overlay says so until then.
 - The account row signs in to the chosen server, also one chosen for the next launch, so that launch is online at once.
   - **Infinity:** a QR code to scan with a phone (below).
   - **OpenSmash:** its account page, in the PS5's browser. The row says so before it opens. OpenSmash's account service has no sign-in for a second device yet: its page hands the session to `http://127.0.0.1:<port>/callback` on the device that opened it, which a phone cannot reach on the PS5.
