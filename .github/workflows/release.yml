@@ -61,6 +61,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      signed: ${{ steps.make.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,6 +74,7 @@ jobs:
       # (no copy of the game here: nx/facts.toml holds what the patch must know of it. Before a release, on a PC that has
       # one: `build.py make nx --game <its ExeFS folder>` checks the patch against it.)
       - name: Test and build the patch for the Switch
+        id: make
         shell: pwsh
         env:
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
@@ -81,9 +84,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $sign = @()
           if ($env:KEY) { Set-Content "$env:RUNNER_TEMP/nx.key" $env:KEY; $sign = '--key', "$env:RUNNER_TEMP/nx.key" }
-          elseif ($env:TAG) { throw 'a release needs the secret NX_KEY, to sign nx-patch.zip' }
+          elseif ($env:TAG) { Write-Output '::warning::no secret NX_KEY: nx-patch.zip is built unsigned and left out of the release' }
           python third_party/infinity-sdk/switch/build.py make nx @sign
-          exit $LASTEXITCODE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "signed=$(if ($sign) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         with:
           name: nx-patch
@@ -103,8 +107,8 @@ jobs:
         # release, testing ones too.
         # The tag's commit is the one checked out: HEAD.)
         run: python3 tools/make_recomplauncher_zip.py --tag "${{ needs.check.outputs.tag }}" --rev HEAD --out dist
-      - name: The patch for the Switch   # (signed: only a run on a tag has it)
-        if: github.ref_type == 'tag'
+      - name: The patch for the Switch   # (signed: only a run on a tag, with the secret NX_KEY, has it)
+        if: github.ref_type == 'tag' && needs.switch.outputs.signed == 'true'
         uses: actions/download-artifact@v4
         with:
           name: nx-patch
