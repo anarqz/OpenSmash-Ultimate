@@ -75,13 +75,31 @@ def update_section(path, keys):
     return found[0] if len(found) == 1 else None
 
 
-def list_ncas(folder, depth=1, convert_nsz=True, keys=None):
+def list_ncas(folder, depth=1, convert_nsz=True, keys=None, extra_files=(), exclude_dir=None):
     """[(path, name)] of the NCAs in a folder and `depth` levels of subfolders: <name>.nca as a
     file, or a folder <name>.nca holding the file as 00 (Ryujinx); .nsp and .xci packages
     likewise, as (path, name) in the second list. An .nsz is listed through its plain copy
     (tools/nsz.py: minutes, made once), or with convert_nsz False as itself, read in place by
     scan (its NCZ entries' headers only). keys: the plain copy may be a split one (tools/nsz.py split_wanted)."""
     ncas, nsps = [], []
+    excluded = os.path.normcase(os.path.realpath(exclude_dir)) if exclude_dir else None
+
+    def add(p, n):
+        low = n.lower()
+        if low.endswith(".nca"):
+            if os.path.isfile(p):
+                ncas.append((p, n))
+            elif os.path.isfile(os.path.join(p, "00")):
+                ncas.append((os.path.join(p, "00"), n))
+        elif low.endswith((".nsp", ".xci")) and os.path.isfile(p):
+            nsps.append((p, n))
+        elif low.endswith(".nsz") and os.path.isfile(p):   # (read through its plain copy in dump/nsz: tools/nsz.py)
+            if convert_nsz:
+                import nsz
+                split = (lambda p=p: update_section(p, keys)) if keys and nsz.split_wanted() else None
+                nsps.append((nsz.plain_nsp(p, split=split), n))
+            else:
+                nsps.append((p, n))
 
     def visit(d, level):
         try:
@@ -90,25 +108,19 @@ def list_ncas(folder, depth=1, convert_nsz=True, keys=None):
             return
         for n in names:
             p = os.path.join(d, n)
-            low = n.lower()
-            if low.endswith(".nca"):
-                if os.path.isfile(p):
-                    ncas.append((p, n))
-                elif os.path.isfile(os.path.join(p, "00")):
-                    ncas.append((os.path.join(p, "00"), n))
-            elif low.endswith((".nsp", ".xci")) and os.path.isfile(p):
-                nsps.append((p, n))
-            elif low.endswith(".nsz") and os.path.isfile(p):   # (read through its plain copy in dump/nsz: tools/nsz.py)
-                if convert_nsz:
-                    import nsz
-                    split = (lambda p=p: update_section(p, keys)) if keys and nsz.split_wanted() else None
-                    nsps.append((nsz.plain_nsp(p, split=split), n))
-                else:
-                    nsps.append((p, n))
-            elif os.path.isdir(p) and level < depth:
-                visit(p, level + 1)
+            if depth is None and os.path.islink(p):
+                continue
+            if os.path.isdir(p) and not n.lower().endswith(".nca"):
+                if excluded and os.path.normcase(os.path.realpath(p)) == excluded:
+                    continue
+                if depth is None or level < depth:
+                    visit(p, level + 1)
+            else:
+                add(p, n)
 
     visit(folder, 0)
+    for path in extra_files:
+        add(os.fspath(path), os.path.basename(path))
     return ncas, nsps
 
 
@@ -235,12 +247,12 @@ def nsz_ncas(path, keys):
     return out
 
 
-def scan(folder, keys, depth=2, convert_nsz=True):   # (two levels: Game\Updates\x.nsp, an emulator's per-title folders)
+def scan(folder, keys, depth=2, convert_nsz=True, extra_files=(), exclude_dir=None):   # (two levels: Game\Updates\x.nsp, an emulator's per-title folders)
     """{"contents": [records], "unread": ["name: why"]} for the folder's NCAs and packages. With
     convert_nsz False an .nsz is not made plain (a quick look: the installers' check), so its
     program's data.arc version and its control data's names are not read."""
     contents, unread = [], []
-    ncas, nsps = list_ncas(folder, depth, convert_nsz, keys)
+    ncas, nsps = list_ncas(folder, depth, convert_nsz, keys, extra_files, exclude_dir)
     opened = []
     for path, name in ncas:
         try:

@@ -74,6 +74,7 @@ import hashlib
 import importlib.util
 import os
 import platform
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -470,14 +471,21 @@ def fonts_done():
     return not missing_fonts(FONTS) or os.path.exists(FONTS + ".none")
 
 
-def prepared():
+def prepared(ps5=False):
     """Everything step 3 to 8 make from the game files is there: the program (13.0.5's), the
     fonts (or the open ones), the game data's cfg (and the files it reads) and the DLC step. Then
     the game files are not asked for."""
     relocate_cfgs()   # (a moved or copied folder: SSBU_RELOCATE_CFG)
-    return (not [n for n in EXEFS_FILES if not os.path.isfile(os.path.join(EXEFS, n))]
-            and old_folder_version() is None
-            and fonts_done() and romfs_cfg_ok(os.path.join(MODULES, "romfs.cfg")) and romfs_checked() and aoc_done())
+    ready = (not [n for n in EXEFS_FILES if not os.path.isfile(os.path.join(EXEFS, n))]
+             and old_folder_version() is None
+             and fonts_done() and romfs_cfg_ok(os.path.join(MODULES, "romfs.cfg")) and romfs_checked() and aoc_done())
+    if ready and ps5:   # (--prepare-ps5: tools/ps5/game_revision.py)
+        from ps5.game_revision import check_prepared_inputs
+        try:
+            check_prepared_inputs(Path(EXEFS) / "main", MODULES)
+        except (ValueError, OSError, struct.error):
+            return False
+    return ready
 
 
 def old_folder_version():
@@ -1269,7 +1277,7 @@ def load_saved():
     return saved
 
 
-def find_program(game, keys, quick=False):
+def find_program(game, keys, quick=False, archive_files=None):
     """(path, title id, record, scan) of the program to build from, among the game folder's
     files (tools/gamefiles.py: the guide's folder, an emulator's installed-content folder, update
     and DLC .nsp packages). quick: an .nsz is read as it is, without its plain copy (dump/nsz, about 4 GB and
@@ -1278,7 +1286,8 @@ def find_program(game, keys, quick=False):
     import gamefiles
     quick = quick and os.environ.get("SSBU_NSZ_QUICK_LOOK", "1").strip() != "0"
     try:
-        result = gamefiles.scan(game, keys, convert_nsz=not quick)
+        result = (gamefiles.scan(game, keys, convert_nsz=not quick) if archive_files is None
+                  else gamefiles.scan(game, keys, depth=None, extra_files=archive_files, exclude_dir=DUMP))
     except ValueError as e:   # (tools/nsz.py convert: an .nsz cut short)
         raise Failed(f"A compressed package could not be read ({e}): most often a copy or a download cut short. Get the whole "
                      "file again.")
@@ -1294,6 +1303,8 @@ def find_program(game, keys, quick=False):
         if not contents and not unread:
             why.append("Copy the game's program .nca there (setup guide step 2).")
         raise Failed("\n  ".join(why))
+    if archive_files is not None and int(program["app"], 16) != gamefiles.APP_ID:
+        raise Failed("The selected backup folder does not contain a Smash Ultimate program.")
     title = int(program["title_id"], 16)
     log(f"  program: {gamefiles.where(program)} (title id {title:016X})")
     return program["path"], title, program, result
@@ -1532,9 +1543,35 @@ def check_game_data(cfg, game):
     log(f"  game data version {game_version.REQUIRED}")
 
 
-def write_romfs_cfg(game, keys, the_program):
-    """Step 6. Returns a DataCheck to start after step 8 when the data's check is left for later, else None."""
+def write_romfs_cfg(game, keys, the_program, ps5=False):
+    """Step 6. Returns a DataCheck to start after step 8 when the data's check is left for later, else None.
+    ps5 (--prepare-ps5): every block of the updated data verified before it counts (apply_data_update)."""
     romfs_bin = os.path.join(game, "romfs.bin")
+    if ps5 and os.path.isfile(romfs_bin):
+        import arc
+        import game_version
+        from nca import is_plain_romfs
+        from ps5.game_revision import PENDING_VERIFICATION
+        if not is_plain_romfs(romfs_bin):
+            raise Failed(f"{romfs_bin} is not a readable RomFS image.")
+        os.makedirs(MODULES, exist_ok=True)
+        base_cfg = os.path.join(MODULES, "romfs_base.cfg")
+        with open(base_cfg, "w", newline="\n") as f:
+            f.write(f"{os.path.abspath(romfs_bin)}\n0\n")
+        try:
+            version = arc.game_data_version(base_cfg)
+        except (SystemExit, OSError, ValueError, struct.error) as e:
+            raise Failed(f"Cannot read the game data in {romfs_bin}: {e}") from e
+        if version == game_version.DATA_ARC_VERSION:
+            os.replace(base_cfg, os.path.join(MODULES, "romfs.cfg"))
+            (Path(MODULES) / "romfs.unverified.txt").unlink(missing_ok=True)
+            (Path(MODULES) / PENDING_VERIFICATION).unlink(missing_ok=True)
+            return
+        path, _title, program, _result = the_program()
+        if program["romfs"] != "patch" or game_version.scan_problem(program):
+            raise Failed(f"The older game data in {romfs_bin} needs the {game_version.REQUIRED} update.")
+        apply_data_update(path, program, base_cfg, keys)
+        return None
     if os.path.isfile(romfs_bin) and (LINUX or MACOS):   # (Configure-Game-Data.ps1's checks are Windows-only: the format's here)
         from nca import is_plain_romfs
         if not is_plain_romfs(romfs_bin):
@@ -1590,6 +1627,9 @@ def write_romfs_cfg(game, keys, the_program):
             base_ref = nca_ref(base) if base["romfs"] == "plain" else [decrypt_once(base, keys)]
         run([sys.executable, os.path.join("tools", "nca.py"), "romfs-cfg", *base_ref, "--keys", keys, "--out", base_cfg],
             f"The game data inside {gamefiles.where(base)} can't be read (see above).")
+        if ps5:
+            apply_data_update(path, program, base_cfg, keys)
+            return None
         log("  applying the update over the game's data (a few minutes; every block of the result is checked)")
         inner = ["--inner", program["name"]] if program["container"] else []   # (the package may hold the game too)
         run([sys.executable, os.path.join("tools", "update.py"), "apply", path, *inner, "--base", base_cfg, "--keys", keys,
@@ -1606,6 +1646,19 @@ def write_romfs_cfg(game, keys, the_program):
     else:
         raise Failed(f"There is no romfs.bin in {game}, and {gamefiles.where(program)} holds no game data. Put the game's "
                      "data there as romfs.bin: unencrypted, with the 13.0.5 update applied (setup guide part 2).")
+
+
+def apply_data_update(path, program, base_cfg, keys):
+    """(--prepare-ps5) The update over the game's data, every block of the result verified before it counts: update.py apply
+    --require-verified leaves tools/ps5/game_revision.py's PENDING_VERIFICATION until then."""
+    log("  applying the update over the game's data and verifying the resulting blocks")
+    inner = ["--inner", program["name"]] if program["container"] else []
+    run([sys.executable, os.path.join("tools", "update.py"), "apply", path, *inner, "--base", base_cfg, "--keys", keys,
+         "--require-verified", "--dump", DUMP],
+        "Could not apply and verify the update. See the updater output above and check that the base and update are complete.")
+    warning = unverified_warning(os.path.join(MODULES, "romfs.unverified.txt"))
+    if warning:
+        log(warning)
 
 
 SAVE_DISK_FILE = os.path.join("config", "save_disk.txt")
@@ -2175,8 +2228,14 @@ class Lap:
 
 
 def build(a):
-    log("[1/9] Check the tools")
-    compiler = check_tools(accept=getattr(a, "accept_license", False))   # (a CompilerDownload when there is no compiler yet: it downloads during steps 3-8)
+    ps5 = getattr(a, "prepare_ps5", False)
+    compiler = None
+    if ps5:   # (the PS5 compiles on the console: no compiler here, only its data - tools/ps5/game_revision.py)
+        from ps5.game_revision import PENDING_VERIFICATION, main_revision, require_build_target, require_verified_data
+        log("Preparing Smash 13.0.5 data for the PS5 toolchain")
+    else:
+        log("[1/9] Check the tools")
+        compiler = check_tools(accept=getattr(a, "accept_license", False))   # (a CompilerDownload when there is no compiler yet: it downloads during steps 3-8)
 
     log("\n[2/9] Install the Python packages")
     install_packages()
@@ -2188,6 +2247,9 @@ def build(a):
     relocate_cfgs()   # (a moved or copied folder: its cfgs name dump/modules by the old path - SSBU_RELOCATE_CFG)
     exefs_done = not old and not [n for n in EXEFS_FILES if not os.path.isfile(os.path.join(EXEFS, n))]
     romfs_done = not old and romfs_cfg_ok(cfg) and romfs_checked()
+    if ps5 and (Path(MODULES) / PENDING_VERIFICATION).exists():
+        exefs_done = False
+        romfs_done = False
     log("\n[3/9] Your folders")
     os.makedirs(DUMP, exist_ok=True)
     saved = load_saved()
@@ -2195,7 +2257,7 @@ def build(a):
     found = None   # (find_program's answer, once asked; the steps below read it, never set it)
     # (the launcher's build after an update, with the game set up already: a folder that can no longer be read is
     # left out rather than stopping the update - usable_folders. SSBU_UPDATE_NEEDS_GAME_FILES=1: as 0.5.7, it stops)
-    if (NO_INPUT and a.game and exefs_done and romfs_done and aoc_done()
+    if (not ps5 and NO_INPUT and a.game and exefs_done and romfs_done and aoc_done()
             and os.environ.get("SSBU_UPDATE_NEEDS_GAME_FILES", "").strip() != "1"):
         a.game, a.keys, found = usable_folders(a.game, a.keys, saved)
     if a.game and os.path.exists(no_aoc):   # (a game folder named now may have DLC that the last one hadn't)
@@ -2235,10 +2297,21 @@ def build(a):
     if not keys:
         log("  none needed: the steps that read them are done")
 
+    archive_files = []
+    if ps5 and game:
+        from ps5.backup_archives import expand_archives
+        import zipfile
+        try:
+            archive_files = expand_archives(game, os.path.join(DUMP, "ps5-archives"), exclude_dir=DUMP)
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.CalledProcessError) as e:
+            raise Failed(f"Could not read a backup archive: {e}") from e
+
     def the_program():
         nonlocal found
         # (the program and data set up already: only which game it is and its DLC are read - no plain .nsz copy)
-        found = found or find_program(game, keys, quick=exefs_done and romfs_done and not old)
+        if found is None:
+            found = (find_program(game, keys, archive_files=archive_files) if ps5
+                     else find_program(game, keys, quick=exefs_done and romfs_done and not old))
         return found
 
     if old:
@@ -2294,12 +2367,28 @@ def build(a):
 
     log(shown("\n[6/9] Connect your game data (dump\\modules\\romfs.cfg)"))
     data_check = None   # (a DataCheck: the updated data's blocks, checked beside the build)
+    if ps5 and romfs_done and game:   # (--prepare-ps5: what is there checked again, whole)
+        with open(cfg, encoding="utf-8-sig") as f:
+            layered = f.readline().strip() == "layered"
+        if layered:
+            path, _title, program, _scan = the_program()
+            inner = ["--inner", program["name"]] if program["container"] else []
+            try:
+                run([sys.executable, os.path.join("tools", "update.py"), "verify", path, *inner, "--keys", keys],
+                    "The cached game data needs to be prepared again.")
+            except Failed:
+                romfs_done = False
+        else:
+            try:
+                check_game_data(cfg, game)
+            except Failed:
+                romfs_done = False
     if romfs_done:
         log("  already done")
     else:
         if os.path.exists(cfg):
             log(f"  {cfg} reads a file that is not there any more: setting it again")
-        data_check = write_romfs_cfg(game, keys, the_program)
+        data_check = write_romfs_cfg(game, keys, the_program, ps5=True) if ps5 else write_romfs_cfg(game, keys, the_program)
         if not data_check and not romfs_checked():   # (left by a build cut short, of data set up another way since)
             os.remove(verify_pending())
     try:
@@ -2312,6 +2401,12 @@ def build(a):
         data_check.finish()
         data_check = None
         check_game_data(cfg, game or saved.get("game"))
+    if ps5:
+        try:
+            require_build_target(main_revision(Path(EXEFS) / "main"))
+            require_verified_data(MODULES)
+        except (ValueError, OSError, struct.error) as e:
+            raise Failed(str(e)) from e
 
     log(shown("\n[7/9] Turn on your DLC (dump\\modules\\aoc.cfg)"))
     # (DLC added to the game folder after the first build was never seen: with a game folder named, its DLC is
@@ -2329,6 +2424,13 @@ def build(a):
             log(f"  no dlc folder in {game}, and no DLC among its files: no DLC")
             with open(no_aoc, "w", newline="\n") as f:   # (so that the game files are not asked for again for this)
                 f.write("no DLC was found in the game files; give --game to look again\n")
+        elif ps5:
+            from nca import aoc_cfg
+            packages = sorted({c["path"] for c in result["contents"] if c["kind"] == "dlc" and c["app"] == rec["app"]})
+            try:
+                aoc_cfg(packages or [dlc], keys, aoc, title & ~0xFFF, merge=again)
+            except (OSError, ValueError, SystemExit, struct.error) as e:
+                raise Failed(f"Could not read DLC for this backup: {e}") from e
         else:
             # (read again over an aoc.cfg already there: --merge keeps the DLC added since from another folder, by the
             # launcher's Settings > DLC, and adds what the game folder holds)
@@ -2364,6 +2466,9 @@ def build(a):
         if given_back:
             log(given_back)
 
+    if ps5:
+        log("Smash 13.0.5 game data is ready for PS5 code generation.")
+        return
     exe = os.path.relpath(EXE, ROOT)
     if MACOS:   # (the app the program is in)
         exe = os.path.relpath(os.path.dirname(os.path.dirname(os.path.dirname(EXE))), ROOT)
@@ -2656,6 +2761,22 @@ def build_mac_program(jobs, dll=False, gen_jobs=None, ahead=None):
         "The build failed (see above). " + retry, {disk_room.EXIT: disk_room.FULL})
 
 
+def prepare_ps5(a):
+    os.makedirs(DUMP, exist_ok=True)
+    with open(os.path.join(DUMP, "ps5-prepare.lock"), "a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise Failed(f"Cannot take the PS5 preparation lock in {DUMP}: {e}") from e
+        build(a)
+
+
 def main():
     launcher = "Install OpenSmash.command" if MACOS else "tools\\install_opensmash.ps1"
     ap = argparse.ArgumentParser(description=f"Build the game from your own files ({launcher}).")
@@ -2669,6 +2790,8 @@ def main():
     ap.add_argument("--jobs", type=int, help="how many files to compile at a time (default: by the RAM)")
     ap.add_argument("--check", action="store_true", help="only check the tools (step 1) and stop")
     ap.add_argument("--prepare-only", action="store_true", help="do every step but the build itself (9)")
+    ap.add_argument("--prepare-ps5", action="store_true",
+                    help="prepare and verify 13.0.5 from the player's backup for the PS5 toolchain")
     ap.add_argument("--game-dll", action="store_true",
                     help="link the game's modules into a library of their own beside the program, which the program "
                          "loads at start, rather than into the program (tools/game_dll.py)")
@@ -2690,12 +2813,14 @@ def main():
     if saving:
         log("Save disk space is on (the launcher's Settings > Storage): " + ", ".join(f"{k}={v}" for k, v in sorted(saving.items())))
     if a.check_ready:
-        return 0 if prepared() else 1
+        return 0 if prepared(ps5=a.prepare_ps5) else 1
     try:
         if a.check:
             log("[1/9] Check the tools")
             check_tools(fetch=False)
             log("\nThe tools are ready.")
+        elif a.prepare_ps5:
+            prepare_ps5(a)
         else:
             import build_lock
             with build_lock.hold(ROOT, log):   # (another build of this folder ends first)

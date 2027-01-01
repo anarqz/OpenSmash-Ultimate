@@ -229,7 +229,12 @@ def build(which=("opus", "libvpx"), jobs=16, force=False, log=print, target=None
 def static_libraries(out, arch="arm64"):
     """name -> (library, root, folders, includes, defines, have) of the static libraries a
     clang build for `arch` makes in out/codecs (macOS: arm64; Linux with the build kit, tools/linux/kit.py:
-    the instruction set, tools/isa.py)."""
+    the instruction set, tools/isa.py; the PS5 player: ps5, tools/ps5/link_boot.py)."""
+    if arch == "ps5":   # (opus as on Windows; libvpx with the PS5's own vpx_config.h in tools/ps5/vpx before config/)
+        codecs = os.path.join(out, "codecs")
+        return {"opus": (os.path.join(codecs, "libopus.a"), OPUS, OPUS_FOLDERS, OPUS_INCLUDES, OPUS_DEFINES, have_opus),
+                "libvpx": (os.path.join(codecs, "libvpx.a"), VPX, VPX_FOLDERS,
+                           (os.path.join(TOOLS, "ps5", "vpx"), *VPX_INCLUDES), (), have_vpx)}
     if arch in ("avx2", "x86-64-v2"):
         # (opus as on Windows; libvpx with config-arm64/: portable C with POSIX threads, and nothing of arm64 in it)
         codecs = os.path.join(out, "codecs")

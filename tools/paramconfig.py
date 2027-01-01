@@ -7,8 +7,9 @@ import json
 import os
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+HERE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else ""
+if HERE and HERE not in sys.path:
+    sys.path.insert(0, HERE)
 import prc
 from paramconfig_kinds import FIGHTERS, WEAPONS
 

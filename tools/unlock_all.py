@@ -28,14 +28,10 @@ Run it only while the game is closed: the game writes its save from memory. It c
 while a save the game was writing is unfinished (save/<user>.commit: the game finishes it at its
 next start).
 """
-import argparse
-import datetime
 import os
-import shutil
 import struct
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SAVE = os.path.join("save", "0123456789abcdeffedcba9876543210", "save_data", "system_data.bin")
 # the save layout, by the build id of the game's main module (tools/game_version.py's; this file
 # is copied into packages on its own): (game version, save size, FLAGS, MILESTONES, REACHED), as CompleteSave.cs
@@ -58,7 +54,8 @@ HOW = 4
 
 
 def record(t, how=HOW):
-    return (t.year | t.month << 12 | t.day << 16 | t.hour << 21 | t.minute << 26 | t.second << 32
+    year, month, day, hour, minute, second = (t.timetuple() if hasattr(t, "timetuple") else t)[:6]
+    return (year | month << 12 | day << 16 | hour << 21 | minute << 26 | second << 32
             | how << 48 | 1 << 63)
 
 
@@ -102,9 +99,25 @@ def main_build_id(root):
     return head[0x40:0x60].hex().rstrip("0").upper()
 
 
+def validate_fighter_save(data, build_id):
+    _, size, flags_at, milestones, _ = LAYOUTS[build_id]
+    if len(data) != size or struct.unpack_from("<I", data)[0] != size:
+        raise ValueError(f"not a system_data.bin of the expected layout ({len(data)} bytes)")
+    flags = [data[flags_at + 8 * n:flags_at + 8 * n + 8] for n in range(len(FIGHTERS))]
+    if any(flags[n][0] != 1 for n in STARTERS) or any(f[0] > 1 or any(f[5:]) for f in flags):
+        raise ValueError("the fighter table does not look as expected: this save's layout is not what this tool knows")
+    for m in FIGHTER_MILESTONES:
+        old = struct.unpack_from("<Q", data, milestones + 8 * m)[0]
+        if old and not old >> 63:
+            raise ValueError(f"unexpected milestone {old:#x}: this save's layout is not what this tool knows")
+
+
 def main():
+    import argparse
+    import datetime
+    import shutil
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default=ROOT, help=argparse.SUPPRESS)   # (the OpenSmash folder: tests)
+    ap.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), help=argparse.SUPPRESS)
     ap.add_argument("--save", help="the save to change (default: " + SAVE.replace(os.sep, "/") + ")")
     ap.add_argument("--dry-run", action="store_true", help="list what would be unlocked, change nothing")
     a = ap.parse_args()
@@ -114,7 +127,7 @@ def main():
         version = open(vt).readline().strip() if os.path.exists(vt) else "unknown"
         raise SystemExit(f"{os.path.abspath(a.root)} has game version {version} (main {build_id[:16]}): this tool knows the save "
                          f"layout of {', '.join(v[0] for v in LAYOUTS.values())} only, so it changes nothing here")
-    version, SAVE_SIZE, FLAGS, MILESTONES, _REACHED = LAYOUTS[build_id]
+    version = LAYOUTS[build_id][0]
     a.save = a.save or os.path.join(a.root, SAVE)
     print(f"game version {version}: {a.save}")
     launcher = "launchers/Unlock All Fighters.command" if sys.platform == "darwin" else "Unlock All Fighters"
@@ -129,15 +142,10 @@ def main():
                          f"menu (it finishes that save), close it, then run {launcher} again.")
 
     data = bytearray(open(a.save, "rb").read())
-    if len(data) != SAVE_SIZE or struct.unpack_from("<I", data, 0)[0] != SAVE_SIZE:
-        raise SystemExit(f"{a.save}: not a system_data.bin of the expected layout ({len(data)} bytes)")
-    flags = [data[FLAGS + 8 * n: FLAGS + 8 * n + 8] for n in range(len(FIGHTERS))]
-    if any(flags[n][0] != 1 for n in STARTERS) or any(f[0] > 1 or any(f[5:]) for f in flags):
-        raise SystemExit("the fighter table does not look as expected: this save's layout is not what this tool knows")
-    for m in FIGHTER_MILESTONES:
-        old = struct.unpack_from("<Q", data, MILESTONES + 8 * m)[0]
-        if old and not old >> 63:
-            raise SystemExit(f"unexpected milestone {old:#x}: this save's layout is not what this tool knows")
+    try:
+        validate_fighter_save(data, build_id)
+    except ValueError as error:
+        raise SystemExit(f"{a.save}: {error}") from None
 
     added, marked, cleared = unlock(data, datetime.datetime.now())
     if not added and not marked and not cleared:

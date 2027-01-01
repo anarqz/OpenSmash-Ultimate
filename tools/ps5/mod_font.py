@@ -11,7 +11,7 @@ def build(dest):
     draw = ImageDraw.Draw(out)
     widths = []
     for face, name in enumerate(("third_party/fonts_open/nintendo_udsg-r_std_003.ttf",
-                                 "OpenSmash.Launcher/Assets/Anton-Regular.ttf")):
+                                 "tools/ps5/fonts/Anton-Regular.ttf")):
         font = ImageFont.truetype(str(ROOT/name), 36)
         for n in range(96):
             char = chr(n+32) if n < 95 else " "

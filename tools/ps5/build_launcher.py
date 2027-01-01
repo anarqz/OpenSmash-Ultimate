@@ -42,7 +42,8 @@ def frozen_modules(work, sdk, source, console=False):
     for path in (lib/"tomllib").glob("*.py"):
         modules["tomllib/"+path.name] = path
     for name in ("paramconfig","paramconfig_kinds","game_version","lift","a64","lift_simd","regcache","partition_table","nso","funcs","nca","boot_layout",
-                 "recomp","eh","arc_header","arc_index","romfs_patch","unlock_all","arc","mods","stage_mods","csk","msbt","prc","css_layout"):
+                 "recomp","eh","arc_header","arc_index","romfs_patch","unlock_all","arc","mods","stage_mods","csk","msbt","prc","css_layout",
+                 "marks","vcache"):
         modules[name+".py"] = ROOT/"tools"/(name+".py")
     modules["patch_metadata.py"] = HERE/"patch_metadata.py"
     pin = work/"hdr_release.py"
@@ -50,7 +51,7 @@ def frozen_modules(work, sdk, source, console=False):
     modules["hdr_release.py"] = pin
     modules["hdr_motion.py"] = ROOT/"tools/hdr_motion.py"
     modules["hdr_console.py"] = HERE/"launcher/hdr_console.py"
-    config = json.loads((ROOT/"OpenSmash.Core/account_service.json").read_text())
+    config = json.loads((HERE/"account_service.json").read_text())
     account = work/"account_service_config.py"
     account.write_text(f"KEY = {config['publishable_key']!r}\n")
     modules["account_service_config.py"] = account
@@ -65,8 +66,8 @@ def frozen_modules(work, sdk, source, console=False):
     rules.write_text(f"HLE = frozenset({sorted(hle_names())!r})\nWRAPS = {runtime_wraps()!r}\nHOOKS = {hook_list()!r}\n")
     modules["boot_rules.py"] = rules
     cache_id = hashlib.sha256()
-    for path in [*(modules[n + ".py"] for n in ("a64","lift","lift_simd","regcache","nso","funcs","boot_layout","startup_build",
-                                                 "recomp","eh","startup_program","boot_rules")),
+    for path in [*(modules[n + ".py"] for n in ("a64","lift","lift_simd","regcache","marks","vcache","nso","funcs","boot_layout",
+                                                 "startup_build","recomp","eh","startup_program","boot_rules")),
                  HERE/"launcher/compile_entry.c", HERE/"launcher/build_io.c", work/"compiler-headers.bin",
                  sdk/"lib/native-compile-link.o"]:
         with path.open("rb") as stream:
@@ -349,7 +350,7 @@ def build(kit_root, sdk, source, work, startup_check=None, game_object=None, com
     write_notices(rar, licenses/"libarchive.txt")
     (licenses/"HACL-SHA1.txt").unlink(missing_ok=True)
     for src,name in [(ROOT/"LICENSE","GPL-3.0.txt"),(source/"LICENSE","CPython.txt"),(expat/"COPYING","Expat.txt"),(kit/"NOTICE.md","PS5-kit.md"),
-                     (ROOT/"NOTICE.md","OpenSmash.md"),(ROOT/"OpenSmash.Launcher/Assets/Anton-OFL.txt","Anton-OFL.txt"),
+                     (ROOT/"NOTICE.md","OpenSmash.md"),(HERE/"fonts/Anton-OFL.txt","Anton-OFL.txt"),
                      (ROOT/"third_party/opus/COPYING","Opus.txt"),(ROOT/"third_party/libvpx/LICENSE","libvpx.txt"),
                      (ROOT/"third_party/stb/LICENSE.txt","stb-image.txt"),
                      (ROOT/"third_party/libvpx/PATENTS","libvpx-PATENTS.txt")]:

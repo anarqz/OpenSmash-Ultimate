@@ -46,38 +46,49 @@ subsdk0 and sdk from --exefs (dump/exefs if not given) for the names other modul
 (hook_imports).
 """
 import bisect
-import hashlib
 import json
-import mmap
 import os
 import re
 import struct
 import sys
 import time
 from collections import Counter
-from multiprocessing import Pool
 
-# this folder, for the modules below: a Python with a ._pth file (the embeddable one the installer
-# sets up when the PC has none) does not put a script's own folder on the path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import bigdir  # noqa: E402
-import disk_room  # noqa: E402
-import game_dll  # noqa: E402
-import isa  # noqa: E402
-import ladder  # noqa: E402
-import modcache  # noqa: E402
-import objcache  # noqa: E402
-import occ_build  # noqa: E402
-import progress  # noqa: E402
-import tidy  # noqa: E402
-from funcs import discover  # noqa: E402
+try:   # (the PS5 launcher's own module: there, this file lifts the game's code on the console - tools/ps5/launcher)
+    import _opensmash_io as console_io
+except ImportError:
+    console_io = None
+
+if console_io is None:
+    import hashlib
+    import mmap
+    from multiprocessing import Pool
+    # this folder, for the modules below: a Python with a ._pth file (the embeddable one the installer
+    # sets up when the PC has none) does not put a script's own folder on the path
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bigdir  # noqa: E402
+    import disk_room  # noqa: E402
+    import game_dll  # noqa: E402
+    import isa  # noqa: E402
+    import ladder  # noqa: E402
+    import modcache  # noqa: E402
+    import objcache  # noqa: E402
+    import occ_build  # noqa: E402
+    import progress  # noqa: E402
+    import tidy  # noqa: E402
+else:   # (what the runtime's sources say, read when the launcher was built: tools/ps5/build_launcher.py)
+    import boot_rules  # noqa: E402
+
+from boot_layout import BASES  # noqa: E402
+from funcs import branch_target, discover, plugin_like, tail_entries  # noqa: E402, F401 (branch_target, tail_entries: re-exported)
+from funcs import functions as find_functions  # noqa: E402
 from lift import Lifter  # noqa: E402
 from nso import Module  # noqa: E402
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = "/app0" if console_io is not None else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TREE = ROOT   # (the tree whose dump/skyline/hooks.txt is read: tools/skyline.py points it at another)
 # Load addresses, in the order the console's loader places (and searches) the modules.
-MODULES = {"main": 0x7100000000, "subsdk0": 0x7108000000, "sdk": 0x7109000000}
+MODULES = dict(BASES)
 # Modules the game loads at run time (NROs). The runtime saves each one it is handed that is
 # not compiled in yet as dump/nro/<build id>.nro; each is then given a load address of its
 # own for good, recorded in dump/nro/bases.txt, so that rebuilding never moves a module
@@ -137,6 +148,8 @@ def base_of(path):
 
 def hle_names():
     """Exported names that have a native implementation in the runtime sources."""
+    if console_io is not None:
+        return boot_rules.HLE
     names = set()
     runtime = os.path.join(ROOT, "runtime")
     for name in os.listdir(runtime):
@@ -180,6 +193,8 @@ def runtime_wraps():
     either macro not in its form at the start of a line, or another name in code that starts as
     theirs do (wrap_uses_unread), one wrapped twice and a name both replaced (HLE) and wrapped
     stop the build."""
+    if console_io is not None:
+        return boot_rules.WRAPS
     by_address, by_name, replaced = {}, {}, set()
     runtime = os.path.join(ROOT, "runtime")
     for name in sorted(os.listdir(runtime)):
@@ -264,7 +279,10 @@ def signature(mod, off, size, n=16):
 def signature_hash(words):
     """What an HLE_WRAP's signature comment holds: the first 16 hex digits of the SHA-256 of
     signature()'s masked words, space-separated. A check of the code, not a copy of it."""
-    return hashlib.sha256(" ".join(words).encode("ascii")).hexdigest()[:16]
+    data = " ".join(words).encode("ascii")
+    if console_io is not None:
+        return console_io.sha256(data).hex()[:16]
+    return hashlib.sha256(data).hexdigest()[:16]
 
 
 def signature_comment(words):
@@ -365,6 +383,8 @@ def hook_list(path=None):
     functions whose callers' whole register state a hook needs (resolve_hooks); see the file.
     Read strictly: a line that isn't an entry, a comment or blank, or that holds anything like
     an instruction word (CONTRIBUTING.md, rule 1: word_like), stops the build."""
+    if console_io is not None and path is None:
+        return boot_rules.HOOKS
     path = path or HOOKS
     if not os.path.exists(path):
         return {}
@@ -925,24 +945,14 @@ def _emit(args):
         r = _emit((index, rest, outdir, False))
         return (r[0], (r[1] | stats["callees"]) - {a for a, _ in funcs}, r[2], r[3], r[4] + stats["traps"], *r[5:7], compiled, r[8])
     own = {a for a, _ in funcs}
-    bodies, ext, bad = [], set(), 0
-    for start, size in funcs:
-        code, why, callees = lifter.lift_function(start, size)
-        bad += sum(why.values())
-        bodies.append(code)
-        ext |= callees
+    bodies, ext, bad = lift_group(lifter, funcs)
     name = f"g{index:04d}" + (COLD_SUFFIX if to_occ else ".c")
-    slots = sorted(lifter.hookable & (ext | own))   # (the hookable functions it calls or defines)
     executed, big = _state.get("executed"), _state.get("big") or 0
     # (tools/coldcode.py: never executed in play, or longer than SSBU_BIG_O0; a hookable function is left optimised:
     # tools/hook_inline_check.py wants its body named only where it is defined)
     cold = sorted(a for a, size in funcs if ((executed is not None and a not in executed) or (big and size // 4 > big))
                   and a not in lifter.hookable)
-    import vcache
-    head = ('#include "recomp.h"\n' + ('#include "hookable.h"\n' if slots else "") + "\n"
-            + (vcache.PRELUDE + "\n" if lifter.vcached else "")
-            + "".join(f"GuestFn f_{lifter.base + a:x};\n" for a in sorted(ext | own))
-            + "".join(f"extern RtHook rt_hook_{lifter.base + a:x};\n" for a in slots))
+    head = unit_head(lifter, own, ext)
     # (SSBU_COLD_O0 / SSBU_BIG_O0, tools/coldcode.py: the marked functions go to <name>_cold.c, compiled whole at /Od
     # (plan); the rest stays in <name>, compiled as before. Every function is defined in exactly one of the two, and
     # both have the same head, so moving one changes nothing but which object holds it. A file with nothing marked is
@@ -969,76 +979,38 @@ def _emit(args):
     return name, ext - own, rows[0][1], rows[0][2], bad, lifter.unresolved, rows, None, problems
 
 
-def branch_target(w, pc):
-    """Where a direct branch (b, b.cond, cbz/cbnz, tbz/tbnz) at pc goes; None for anything else."""
-    if w & 0x7C000000 == 0x14000000 and not w >> 31:                    # b
-        imm, bits = w & 0x3FFFFFF, 26
-    elif w & 0xFF000010 == 0x54000000 or w & 0x7E000000 == 0x34000000:  # b.cond, cbz/cbnz
-        imm, bits = (w >> 5) & 0x7FFFF, 19
-    elif w & 0x7E000000 == 0x36000000:                                  # tbz/tbnz
-        imm, bits = (w >> 5) & 0x3FFF, 14
-    else:
-        return None
-    return pc + (imm - (1 << bits) if imm >> (bits - 1) else imm) * 4
+def lift_group(lifter, funcs):
+    """(their C, one body each; the functions they call; the instructions left unsupported) of a group of functions."""
+    bodies, ext, bad = [], set(), 0
+    for start, size in funcs:
+        code, why, callees = lifter.lift_function(start, size)
+        bad += sum(why.values())
+        bodies.append(code)
+        ext |= callees
+    return bodies, ext, bad
+
+
+def unit_head(lifter, own, ext):
+    """The head of a generated file defining `own` and calling `ext` (after lifting them: vcache's prelude when used)."""
+    import vcache
+    slots = sorted(lifter.hookable & (ext | own))   # (the hookable functions it calls or defines)
+    return ('#include "recomp.h"\n' + ('#include "hookable.h"\n' if slots else "") + "\n"
+            + (vcache.PRELUDE + "\n" if getattr(lifter, "vcached", 0) else "")
+            + "".join(f"GuestFn f_{lifter.base + a:x};\n" for a in sorted(ext | own))
+            + "".join(f"extern RtHook rt_hook_{lifter.base + a:x};\n" for a in slots))
+
+
+def unit_source(lifter, funcs):
+    """(C, the functions it calls outside the group, instructions left unsupported) of a group of functions in one file,
+    whole: what the PS5 launcher compiles on the console (tools/ps5/launcher: fighter_build, full_program)."""
+    own = {a for a, _ in funcs}
+    bodies, ext, bad = lift_group(lifter, funcs)
+    return unit_head(lifter, own, ext) + "\n" + "\n\n".join(bodies) + "\n", ext - own, bad
 
 
 def sizes_of(mod):
     from funcs import eh_frame_functions
     return dict(eh_frame_functions(mod))
-
-
-def plugin_like(mod, found, sizes):
-    """A module built the way Skyline plugins are (Rust, panic=abort): with no unwind table, or one
-    that describes hardly any of its code (a debug build's: just its assembly stubs)."""
-    covered = sum(sizes.get(a, 0) for a, src in found.items() if "eh" in src)
-    return covered * 4 < mod.text.end - mod.text.mem
-
-
-def tail_entries(mod, found):
-    """A module without an unwind table (a Skyline plugin: Rust built with panic=abort) has its
-    functions only from calls, symbols and relocations; a function reached by tail branches
-    alone is not among them. Each function runs to the next entry, so a branch that leaves the
-    stretch it is in goes to another function: its target is one, until no branch leaves."""
-    lo, hi = mod.text.mem, mod.text.end
-    branches = []
-    for pc in range(lo, hi, 4):
-        t = branch_target(mod.u32(pc), pc)
-        if t is not None and lo <= t < hi:
-            branches.append((pc, t))
-    # Functions whose address the code takes itself (adr, or adrp + add: fn pointers handed to
-    # Smashline, Skyline's hooks, closures) are reached only by indirect calls. Not a jump
-    # table's anchor (adr xA, then add xA, xA, wE, lsl #2 a few instructions on).
-    for pc in range(lo, hi, 4):
-        w = mod.u32(pc)
-        if w & 0x1F000000 != 0x10000000:
-            continue
-        rd, imm = w & 31, (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
-        imm -= (1 << 21) if imm >> 20 else 0
-        if w >> 31:   # adrp: with the add that follows
-            nxt = next((mod.u32(q) for q in range(pc + 4, min(pc + 16, hi), 4)
-                        if mod.u32(q) & 0xFFC003E0 == 0x91000000 | rd << 5), None)
-            if nxt is None or (nxt >> 22) & 1:
-                continue
-            t = (pc & ~0xFFF) + (imm << 12) + ((nxt >> 10) & 0xFFF)
-        else:
-            t = pc + imm
-            # (a jump table's anchor: added to the entry it loads, shifted or not - a debug build's
-            # is the adr's own address)
-            if t == pc or any(mod.u32(q) & 0xFF200000 == 0x8B000000 and rd in ((mod.u32(q) >> 5) & 31, (mod.u32(q) >> 16) & 31)
-                              for q in range(pc + 4, min(pc + 24, hi), 4)):
-                continue
-        if lo <= t < hi and not t & 3 and t not in found:
-            found[t] = {"adr"}
-    while True:
-        marks = sorted(set(found) | {lo, hi})
-        added = 0
-        for pc, t in branches:
-            k = bisect.bisect_right(marks, pc) - 1
-            if not marks[k] <= t < marks[k + 1] and t not in found:
-                found[t] = {"b"}
-                added += 1
-        if not added:
-            return
 
 
 def load(path):
@@ -1048,51 +1020,11 @@ def load(path):
 
 
 def functions(mod):
-    """({entry: sources}, [(entry, size)]) with every function of a module that has code (found once a Module)."""
+    """({entry: sources}, [(entry, size)]) with every function of a module that has code (found once a Module: tools/funcs.py)."""
     known = getattr(mod, "functions", None)
     if known is None:
-        known = mod.functions = _functions(mod)
+        known = mod.functions = find_functions(mod)
     return known
-
-
-def _functions(mod):
-    found, sizes = discover(mod)
-    if plugin_like(mod, found, sizes):
-        tail_entries(mod, found)
-    funcs = sorted((a, sizes[a]) for a, src in found.items() if "eh" in src or "plt" in src)
-    # Hand-written assembly (system-call wrappers, memcpy, setjmp, ...) has no unwind entry.
-    # Such a routine runs from its entry to the next known entry or described function,
-    # less any trailing padding.
-    starts = [a for a, _ in funcs]
-    ends = [a + s for a, s in funcs]
-
-    def described(a):
-        k = bisect.bisect_right(starts, a) - 1
-        return k >= 0 and a < ends[k]
-
-    # Compiled code also reaches such routines by tail-jump alone; a `b` out of a described
-    # function to somewhere no description covers is an entry too. (A `b` inside an assembly
-    # routine is left alone: those are its own internal labels.)
-    text = bytes(mod.image[mod.text.mem:mod.text.end])
-    for m in re.finditer(rb"[\x14-\x17]", text[3::4]):
-        src = mod.text.mem + m.start() * 4
-        imm = struct.unpack_from("<I", text, m.start() * 4)[0] & 0x3FFFFFF
-        target = src + (imm - 0x4000000 if imm & 0x2000000 else imm) * 4
-        if mod.text.mem <= target < mod.text.end and target not in found and described(src) and not described(target):
-            found[target] = {"b"}
-    marks = sorted(set(found) | set(starts) | {mod.text.end})
-    extra = []
-    for a in sorted(found):
-        if "eh" in found[a] or "plt" in found[a] or not mod.text.mem <= a < mod.text.end or a & 3:
-            continue
-        if described(a):
-            continue   # an address inside a described function: a data pointer, not an entry
-        end = marks[bisect.bisect_right(marks, a)]
-        while end > a and mod.u32(end - 4) in (0, 0xD503201F, 0xE7FFDEFE):
-            end -= 4
-        if end > a:
-            extra.append((a, end - a))
-    return found, sorted(funcs + extra)
 
 
 def boot_module(path):
@@ -1208,22 +1140,28 @@ def unwind_tables(path, mod=None):
     return plugin_eh.tables(mod, funcs)
 
 
-def image(path, out, mod=None):
-    mod, base = mod or Module(path), base_of(path)
+def relocated_image(mod, base):
+    """(the module's guest image as the player has it - a plugin's unwind tables after it -, its base relocations applied)."""
     img = bytearray(mod.image) + bytes(mod.mem_end - len(mod.image))
-    eh = unwind_tables(path, mod) if path.endswith(".nro") else None
+    eh = unwind_tables(mod.path, mod) if mod.path.endswith(".nro") else None
     if eh:
         import plugin_eh
         at, data, hdr_size = eh
         img = img.ljust(at, b"\0") + data
         o, patch = plugin_eh.mod0_patch(mod, at, hdr_size)
         img[o:o + len(patch)] = patch
-        print(f"{module_key(path)}: unwind tables made for it ({len(data):,} bytes after its image)")
+        print(f"{module_key(mod.path)}: unwind tables made for it ({len(data):,} bytes after its image)")
     n = 0
     for off, typ, _sym, addend in mod.relocs:
         if typ == 1027:
             struct.pack_into("<Q", img, off, base + addend)
             n += 1
+    return img, n
+
+
+def image(path, out, mod=None):
+    mod, base = mod or Module(path), base_of(path)
+    img, n = relocated_image(mod, base)
     with open(out + ".tmp", "wb") as f:   # (put in place whole: half of one, left by a full disk, was newer than its module and stayed)
         f.write(img)
     os.replace(out + ".tmp", out)

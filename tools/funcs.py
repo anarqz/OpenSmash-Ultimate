@@ -11,11 +11,13 @@ Sources, in decreasing order of authority:
 
 Usage: funcs.py <nso> [--out funcs.tsv]
 """
+import bisect
 import re
 import struct
 import sys
 
 from nso import Module
+from a64 import reads_link_offset
 
 
 def bl_targets(text, base, lo, hi):
@@ -25,6 +27,10 @@ def bl_targets(text, base, lo, hi):
     for m in re.finditer(rb"[\x94-\x97]", text[3::4]):   # top byte of each word: BL imm26
         off = m.start() * 4
         imm = struct.unpack_from("<I", text, off)[0] & 0x3FFFFFF
+        # BL .+8 can put the address of a literal into LR for the same routine.
+        # Independent calls, exports and unwind entries still identify real entry points.
+        if imm == 2 and off + 20 <= len(text) and reads_link_offset(*struct.unpack_from("<3I", text, off + 8)):
+            continue
         if imm & 0x2000000:
             imm -= 0x4000000
         t = base + off + imm * 4
@@ -107,6 +113,121 @@ def discover(mod):
         found.setdefault(addr, set()).add("plt")
         sizes[addr] = 16
     return found, sizes
+
+
+def branch_target(w, pc):
+    """Where a direct branch (b, b.cond, cbz/cbnz, tbz/tbnz) at pc goes; None for anything else."""
+    if w & 0x7C000000 == 0x14000000 and not w >> 31:                    # b
+        imm, bits = w & 0x3FFFFFF, 26
+    elif w & 0xFF000010 == 0x54000000 or w & 0x7E000000 == 0x34000000:  # b.cond, cbz/cbnz
+        imm, bits = (w >> 5) & 0x7FFFF, 19
+    elif w & 0x7E000000 == 0x36000000:                                  # tbz/tbnz
+        imm, bits = (w >> 5) & 0x3FFF, 14
+    else:
+        return None
+    return pc + (imm - (1 << bits) if imm >> (bits - 1) else imm) * 4
+
+
+def plugin_like(mod, found, sizes):
+    """A module built the way Skyline plugins are (Rust, panic=abort): with no unwind table, or one
+    that describes hardly any of its code (a debug build's: just its assembly stubs)."""
+    covered = sum(sizes.get(a, 0) for a, src in found.items() if "eh" in src)
+    return covered * 4 < mod.text.end - mod.text.mem
+
+
+def code_addresses(mod, lo, hi):
+    """Yield text addresses formed by instructions in [lo, hi), including callbacks."""
+    # Functions whose address the code takes itself (adr, or adrp + add: fn pointers handed to
+    # Smashline, Skyline's hooks, closures) are reached only by indirect calls. Not a jump
+    # table's anchor (adr xA, then add xA, xA, wE, lsl #2 a few instructions on).
+    for pc in range(lo, hi, 4):
+        w = mod.u32(pc)
+        if w & 0x1F000000 != 0x10000000:
+            continue
+        rd, imm = w & 31, (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
+        imm -= (1 << 21) if imm >> 20 else 0
+        if w >> 31:   # adrp: with the add that follows
+            nxt = next((mod.u32(q) for q in range(pc + 4, min(pc + 16, hi), 4)
+                        if mod.u32(q) & 0xFFC003E0 == 0x91000000 | rd << 5), None)
+            if nxt is None or (nxt >> 22) & 1:
+                continue
+            t = (pc & ~0xFFF) + (imm << 12) + ((nxt >> 10) & 0xFFF)
+        else:
+            t = pc + imm
+            # (a jump table's anchor: added to the entry it loads, shifted or not - a debug build's
+            # is the adr's own address)
+            if t == pc or any(mod.u32(q) & 0xFF200000 == 0x8B000000 and rd in ((mod.u32(q) >> 5) & 31, (mod.u32(q) >> 16) & 31)
+                              for q in range(pc + 4, min(pc + 24, hi), 4)):
+                continue
+        if mod.text.mem <= t < mod.text.end and not t & 3:
+            yield t
+
+
+def tail_entries(mod, found):
+    """A module without an unwind table (a Skyline plugin: Rust built with panic=abort) has its
+    functions only from calls, symbols and relocations; a function reached by tail branches
+    alone is not among them. Each function runs to the next entry, so a branch that leaves the
+    stretch it is in goes to another function: its target is one, until no branch leaves."""
+    lo, hi = mod.text.mem, mod.text.end
+    branches = []
+    for pc in range(lo, hi, 4):
+        t = branch_target(mod.u32(pc), pc)
+        if t is not None and lo <= t < hi:
+            branches.append((pc, t))
+    for t in code_addresses(mod, lo, hi):
+        if t not in found:
+            found[t] = {"adr"}
+    while True:
+        marks = sorted(set(found) | {lo, hi})
+        added = 0
+        for pc, t in branches:
+            k = bisect.bisect_right(marks, pc) - 1
+            if not marks[k] <= t < marks[k + 1] and t not in found:
+                found[t] = {"b"}
+                added += 1
+        if not added:
+            return
+
+
+def functions(mod):
+    """({entry: sources}, [(entry, size)]) with every function of a module that has code."""
+    found, sizes = discover(mod)
+    if plugin_like(mod, found, sizes):
+        tail_entries(mod, found)
+    funcs = sorted((a, sizes[a]) for a, src in found.items() if "eh" in src or "plt" in src)
+    # Hand-written assembly (system-call wrappers, memcpy, setjmp, ...) has no unwind entry.
+    # Such a routine runs from its entry to the next known entry or described function,
+    # less any trailing padding.
+    starts = [a for a, _ in funcs]
+    ends = [a + s for a, s in funcs]
+
+    def described(a):
+        k = bisect.bisect_right(starts, a) - 1
+        return k >= 0 and a < ends[k]
+
+    # Compiled code also reaches such routines by tail-jump alone; a `b` out of a described
+    # function to somewhere no description covers is an entry too. (A `b` inside an assembly
+    # routine is left alone: those are its own internal labels.)
+    text = bytes(mod.image[mod.text.mem:mod.text.end])
+    for m in re.finditer(rb"[\x14-\x17]", text[3::4]):
+        src = mod.text.mem + m.start() * 4
+        imm = struct.unpack_from("<I", text, m.start() * 4)[0] & 0x3FFFFFF
+        target = src + (imm - 0x4000000 if imm & 0x2000000 else imm) * 4
+        if mod.text.mem <= target < mod.text.end and target not in found and described(src) and not described(target):
+            found[target] = {"b"}
+    marks = sorted(set(found) | set(starts) | {mod.text.end})
+    extra = []
+    for a in sorted(found):
+        if "eh" in found[a] or "plt" in found[a] or not mod.text.mem <= a < mod.text.end or a & 3:
+            continue
+        if described(a):
+            continue   # an address inside a described function: a data pointer, not an entry
+        end = marks[bisect.bisect_right(marks, a)]
+        while end > a and mod.u32(end - 4) in (0, 0xD503201F, 0xE7FFDEFE):
+            end -= 4
+        if end > a:
+            extra.append((a, end - a))
+    return found, sorted(funcs + extra)
 
 
 def main():

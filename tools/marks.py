@@ -8,11 +8,16 @@ import os
 import sys
 
 SYSTEMS = ("win32", "linux", "darwin")   # (sys.platform's names)
+try:   # (the PS5 launcher's own module: its lifter compiles for the PS5 player, whose runtime has no place for the marks)
+    import _opensmash_io  # noqa: F401
+    CONSOLE = True
+except ImportError:
+    CONSOLE = False
 
 
 def on(env=None):
     asked = (os.environ if env is None else env).get("SSBU_STORE_MARKS", "").strip()
-    here = sys.platform in SYSTEMS
+    here = sys.platform in SYSTEMS and not CONSOLE
     if asked == "1" and not here:   # (the game's first store would end it)
         raise SystemExit("SSBU_STORE_MARKS=1 is for Windows, Linux and macOS only: this system's runtime has no place for the marks. Remove the setting.")
     return here and asked != "0"

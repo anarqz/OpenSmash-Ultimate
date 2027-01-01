@@ -12,6 +12,9 @@ import tempfile
 from launcher.compact_calls import compact_landing_calls
 
 RUNTIME = Path(__file__).resolve().parents[2] / "runtime"
+# What these scripts lift is compiled for the PS5 player, whose runtime has no place for OpenSmash's store marks (tools/marks.py
+# turns them on by default on the Linux host): off for every lift made here (check_cpu.py, check_startup.py, link_boot.py).
+os.environ["SSBU_STORE_MARKS"] = "0"
 
 
 def module_sources(folder):

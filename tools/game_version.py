@@ -14,10 +14,12 @@ What tells the version, at each point:
 """
 REQUIRED = "13.0.5"
 MAIN_BUILD_ID = "21450C647B8C5940ED5B68218EA128FD3C5D597D"   # main's build id, as tools/nso.py writes it
+MAIN_BUILD_ID_13_0_4 = "3EAE0063B12FD81E99FB5980BA56297049EA94F9"
 UPDATE_TITLE_VERSION = 0x1F0000   # 2031616 (v31): the 13.0.5 update's title version
 DATA_ARC_VERSION = 0x0D0005       # data.arc's version field
 EARLY = "an early release"   # (program_version of a game whose data.arc is older than the version field)
 KNOWN_BUILDS = {   # other main build ids, to name them in messages
+    MAIN_BUILD_ID_13_0_4: "13.0.4",
     "4A3F8ED7DCCE3AD4541A3A2F7622B5B57FC8A55C": "11.0.0",
 }
 

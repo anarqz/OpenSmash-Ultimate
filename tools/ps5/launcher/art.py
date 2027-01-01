@@ -7,7 +7,7 @@ TITLE_NAME = "SmashStation Ultimate"
 
 def make_art(root, work, title):
     branding = root / "tools/ps5/launcher/branding"
-    heading_file = root / "OpenSmash.Launcher/Assets/Anton-Regular.ttf"
+    heading_file = root / "tools/ps5/fonts/Anton-Regular.ttf"
     body_file = root / "third_party/fonts_open/nintendo_udsg-r_std_003.ttf"
     # Package the existing Home art at native VideoOut resolution. Text and
     # progress are runtime layers. Only the Home tile uses the square icon.

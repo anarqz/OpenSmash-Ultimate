@@ -161,12 +161,19 @@ def linked(objects, rt):
     return found
 
 
+# (the PS5 player's own sources: tools/ps5/link_boot.py builds them for the console, no desktop program has them)
+OTHER_PLAYERS = ("ps5",)
+
+
 def runtime_sources(runtime):
-    """Every source file under runtime/ (SOURCES), as its path in runtime/ with /, in order."""
+    """Every source file under runtime/ (SOURCES), as its path in runtime/ with /, in order (not OTHER_PLAYERS')."""
     found = []
     for folder, dirs, files in os.walk(runtime):
         dirs.sort()
         rel = os.path.relpath(folder, runtime).replace(os.sep, "/")
+        if rel.split("/")[0] in OTHER_PLAYERS:
+            dirs[:] = []
+            continue
         found += [n if rel == "." else f"{rel}/{n}" for n in sorted(files) if n.endswith(SOURCES) and not n.startswith("._")]
     return found
 
