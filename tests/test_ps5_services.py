@@ -1922,7 +1922,10 @@ class PlayerServices(unittest.TestCase):
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
             for name in paths:
-                archive.writestr(name, paths[name] if isinstance(paths, dict) else b"test resource")
+                # A fixed date: the same files are the same archive, and so the same mod key, at any time.
+                member = zipfile.ZipInfo(name)
+                member.compress_type, member.external_attr = zipfile.ZIP_DEFLATED, 0o600 << 16
+                archive.writestr(member, paths[name] if isinstance(paths, dict) else b"test resource")
         payload = buffer.getvalue()
         digest = hashlib.md5(payload, usedforsecurity=False).digest()
         def receive(url, path, limit):
