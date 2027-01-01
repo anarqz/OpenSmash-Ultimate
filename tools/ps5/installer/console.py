@@ -90,7 +90,24 @@ class Ftp:
         ftp.connect(host, port, timeout=timeout)
         ftp.login()                 # anonymous: what the console's FTP servers take
         ftp.set_pasv(True)
-        return cls(ftp)
+        f = cls(ftp)
+        f.selfs_as_they_are()
+        return f
+
+    def selfs_as_they_are(self) -> None:
+        """ftpsrv (its FEAT lists SELF) shows a PS5 program, a SELF such as eboot.bin or a .prx, as the ELF inside it: SIZE,
+        LIST and RETR give the ELF's size and bytes, not the ones that were sent and are on the disk (133,088,629 bytes of
+        eboot.bin are 138,074,424 then). A sent program then never looks whole. Its SELF command turns that off and on
+        again, for this connection only."""
+        try:
+            features = self.ftp.sendcmd("FEAT")
+        except ftplib.Error:
+            return                  # no FEAT: not ftpsrv
+        if not re.search(r"^\s*SELF\s*$", features, re.MULTILINE | re.IGNORECASE):
+            return
+        for _ in range(2):          # "226 SELF transfer mode disabled"; "enabled": it was off, so once more
+            if "enabled" not in self.ftp.sendcmd("SELF").lower():
+                return
 
     def close(self) -> None:
         try:
@@ -429,8 +446,8 @@ class Console:
                     g.close()
                 except Problem:
                     pass
-                if now > at + 64 * BLOCK:   # it got further: a flaky network, not a full disk
-                    tries = 1
+                if at + 64 * BLOCK < now <= size:   # it got further: a flaky network, not a full disk. More than
+                    tries = 1                       # was sent is no progress: a server that shows other sizes
                 if tries >= 4:
                     raise Problem(f"The transfer to the PS5 keeps stopping ({e}). Is there room on the PS5, and is it awake? "
                                   "What was sent is kept: try again and it goes on from there.") from e

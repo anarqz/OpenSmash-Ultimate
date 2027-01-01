@@ -2,6 +2,7 @@
 
     deps/venv/Scripts/python -m unittest discover -s tools/ps5/installer/tests
 """
+import ftplib
 import hashlib
 import io
 import json
@@ -20,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 import app  # noqa: E402
 import console  # noqa: E402
+import fake_ps5  # noqa: E402
 import gamefiles  # noqa: E402
 import playerzip  # noqa: E402
 import release  # noqa: E402
@@ -252,6 +254,40 @@ class WithPs5(unittest.TestCase):
         self.assertEqual((self.app / "Smash.xci").read_bytes(), BIG)
         self.assertEqual(starts[0], 0)
         self.assertGreaterEqual(starts[1], 1 << 20)
+
+    def test_ps5_programs_are_sent_as_they_are(self):
+        """ftpsrv shows a SELF (eboot.bin, a .prx) as the bigger ELF inside it unless it is told not to: the upload of
+        SmashMP's eboot.bin went round and round, every copy whole and every SIZE 138,074,424 of 133,088,629 bytes."""
+        program = fake_ps5.SELF_MAGIC + BIG
+        z = self.zipped(eboot=program, **{"sce_module/libc.prx": fake_ps5.SELF_MAGIC + b"P" * 3000})
+        self.ps5.cut_after = 1 << 20        # and one that stops in the middle goes on where it stopped
+        self.install(z)
+        self.assertEqual((self.app / "eboot.bin").read_bytes(), program)
+        self.assertEqual((self.app / "sce_module/libc.prx").read_bytes(), fake_ps5.SELF_MAGIC + b"P" * 3000)
+        self.assertEqual(self.ps5.stored.count(f"{console.APP}/eboot.bin.{z.entries[0].crc:08x}.part"), 2)
+        self.assertEqual(self.console.status().installed_text(), "SmashMP v1")     # eboot.bin's size is the record's
+        self.assertEqual(self.leftovers(), [])
+
+    def test_sizes_that_never_add_up_stop(self):
+        """A server that shows more than was sent, a lot more: that is no progress, and it stops after some tries."""
+        def as_it_shows(host, port):            # one that doesn't turn ftpsrv's SELF view off
+            ftp = ftplib.FTP()
+            ftp.connect(host, port, timeout=5)
+            ftp.login()
+            return console.Ftp(ftp)
+        self.ps5.self_growth = 100 << 20
+        c = Console("127.0.0.1", self.ps5.ftp_port, connect=as_it_shows, api=self.console.api, sleep=quiet)
+        cancel, sends = Quick(), []
+        real = console.Ftp.send
+
+        def send(*a):
+            sends.append(1)
+            if len(sends) > 8:
+                cancel.set()                    # round and round: it would never stop by itself
+            return real(*a)
+        with mock.patch.object(console.Ftp, "send", send), self.assertRaisesRegex(Problem, "keeps stopping"):
+            c.send_app(self.zipped(eboot=fake_ps5.SELF_MAGIC + b"E" * 5000), quiet, cancel)
+        self.assertLessEqual(len(sends), 4)
 
     def test_another_base_is_kept_aside(self):
         self.app.mkdir(parents=True)

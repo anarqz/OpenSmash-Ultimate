@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 TITLE = "PPSA96505"
+SELF_MAGIC = b"\x4f\x15\x3d\x1d"       # a PS5 program (eboot.bin, a .prx)
 
 
 class FakePs5:
@@ -23,6 +24,9 @@ class FakePs5:
         self.registered = False
         self.calls: list[str] = []
         self.stored: list[str] = []     # every STOR's path
+        # ftpsrv 0.22 shows a SELF as the ELF inside it, bigger, unless a connection turns that off with its SELF command
+        self.self_growth = 4985795      # what it adds to SmashMP's eboot.bin
+
         self.sock = socket.create_server(("127.0.0.1", ftp_port))
         self.ftp_port = self.sock.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
@@ -85,6 +89,7 @@ class FakePs5:
 
     def _serve(self, c):
         cwd, rest, rename, data = "/", 0, None, None
+        selfs_as_elf = True
         f = c.makefile("rb")
 
         def say(line):
@@ -93,6 +98,13 @@ class FakePs5:
         def local(path):
             p = path if path.startswith("/") else cwd.rstrip("/") + "/" + path
             return self.root / p.strip("/")
+
+        def is_self(p):
+            with open(p, "rb") as src:
+                return selfs_as_elf and src.read(4) == SELF_MAGIC
+
+        def shown_size(p):
+            return p.stat().st_size + (self.self_growth if is_self(p) else 0)
         try:
             say("220 fake")
             for raw in f:
@@ -110,7 +122,12 @@ class FakePs5:
                         say("550 no such folder")
                 elif cmd == "SIZE":
                     p = local(arg)
-                    say(f"213 {p.stat().st_size}" if p.is_file() else "550 no such file")
+                    say(f"213 {shown_size(p)}" if p.is_file() else "550 no such file")
+                elif cmd == "FEAT":
+                    c.sendall(b"211-Features:\r\n MLSD\r\n KILL\r\n MTRW\r\n SELF\r\n211 End\r\n")
+                elif cmd == "SELF":
+                    selfs_as_elf = not selfs_as_elf
+                    say(f"226 SELF transfer mode {'enabled' if selfs_as_elf else 'disabled'}")
                 elif cmd == "MKD":
                     try:
                         local(arg).mkdir()
@@ -150,8 +167,11 @@ class FakePs5:
                     with d:
                         if cmd == "LIST":
                             for e in sorted(local(cwd).iterdir()):
-                                kind, size = ("d", 512) if e.is_dir() else ("-", e.stat().st_size)
+                                kind, size = ("d", 512) if e.is_dir() else ("-", shown_size(e))
                                 d.sendall(f"{kind}rwxrwxrwx 1 0 0 {size} Dec 03 16:15 {e.name}\r\n".encode())
+                        elif cmd == "RETR" and is_self(p):        # the "ELF": other bytes, and more of them
+                            rest = 0
+                            d.sendall(b"\x7fELF" + p.read_bytes()[4:] + bytes(self.self_growth))
                         elif cmd == "RETR":
                             with open(p, "rb") as src:
                                 src.seek(rest)
