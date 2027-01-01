@@ -137,6 +137,11 @@ The store marks ([`runtime/rt_marks.h`](runtime/rt_marks.h), `hle_rb_marks.h`, `
 
 `tools/mods.py`'s conflict review (`conflicts`), shareable mod lists (`export-list`, `import-list`) and GameBanana update check (`updates`) follow features of [OpenSmash Mod Manager](https://github.com/TRLLZR/OpenSmash-Mod-Manager) by TRLLZR (MIT License, Copyright (c) 2026 OpenSmash-Mod-Manager Installer contributors). The code here is written anew in Python; no file of that project is copied. Thanks to TRLLZR for the design.
 
+### The patch for the Switch (`nx/`)
+
+Built with the Switch kit of the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk) (`third_party/infinity-sdk`, MIT), which contains
+[BearSSL](https://www.bearssl.org) (MIT). `nx-patch.zip` holds both licences and that of `nx/` (GPL-3.0-or-later).
+
 ## ssbu-recomp (`ssbu-recomp/`)
 
 ### Code and data derived from yuzu and suyu

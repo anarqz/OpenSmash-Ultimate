@@ -1,0 +1,20 @@
+# The patch for the Switch, made with the Infinity SDK's kit (infinity-sdk/switch/README.md explains every setting).
+name = "SmashMP"
+version_file = "VERSION"
+# Infinity's directory has the servers under this name.
+app = "opensmashmp"
+game_id = "01006A800016E000"
+files = "rom:/"
+licence = "LICENSE"
+source = "https://github.com/anarqz/OpenSmash-Ultimate"
+# (build/ is this repository's one build folder, and is not kept in git)
+out = "../build/nx"
+
+# No server is named here: the game asks Infinity's directory for those of `app`. Such a server is a seat server, which says
+# where the game server is, and which authority to trust.
+certificate_name = "opensmashmp.game"
+sign_in = "seat"
+# No [[route]]: the rules are in game.h, because the game asks two NAT check servers and keeps its router's port open at one.
+
+# Not set, because the kit has none of them for this game's older system library yet (README.md, "Known limits"):
+# friends = true, which also needs `account`, and news.

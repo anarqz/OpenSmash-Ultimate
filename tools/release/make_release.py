@@ -11,7 +11,7 @@ the game, and the audit checks that every file of a release holds none of it eit
                                                                     server region decides, runtime/net_region.c)
                                                                     DIST/opensmash-release.json and DIST/SHA256SUMS from the
                                                                     files in DIST (opensmash-runtime-*.zip, and the launchers'
-                                                                    OpenSmash-vV-Windows-x64.zip, required: in SHA256SUMS only)
+                                                                    OpenSmash-vV-Windows-x64.zip, required: in SHA256SUMS only; and nx-patch.zip, the same)
 
 The manifest: the release's version and commit, every runtime zip with its SHA-256, the official lobby and the lowest
 online level it lets in (runtime/net.h NET_CLIENT_LEVEL). (OpenSmash's launcher, OpenSmash.exe, read it; this fork has
@@ -39,6 +39,9 @@ RUNTIME = re.compile(r"^opensmash-runtime-(windows|linux|macos)-([a-z0-9-]+)\.zi
 # One for each system, the same project under each name: every release is for Windows and Linux.
 RECOMPLAUNCHER = re.compile(r"^OpenSmash-v(.+)-(Windows|Linux)-x64\.zip$")
 RECOMPLAUNCHER_SYSTEMS = ("Windows", "Linux")
+# The patch for the Switch (nx/README.md), which the Infinity app on the console installs: audited and in SHA256SUMS, not
+# in the manifest. Only a run on a tag has it, signed.
+NX_PATCH = "nx-patch.zip"
 
 
 def _audit_rules():
@@ -168,8 +171,8 @@ def manifest(dist, ver, commit, channel="stable", lobby=None, min_level=0, game_
             if RECOMPLAUNCHER.match(name).group(1) != ver:
                 raise SystemExit(f"{name}: the launchers' zip of another version (this release is {ver})")
             package.add(RECOMPLAUNCHER.match(name).group(2))
-        else:
-            raise SystemExit(f"{name}: not a file a release holds (the runtime's zips, the launchers' zips)")
+        elif name != NX_PATCH:
+            raise SystemExit(f"{name}: not a file a release holds (the runtime's zips, the launchers' zips, {NX_PATCH})")
     for system in RECOMPLAUNCHER_SYSTEMS:
         if system not in package:
             raise SystemExit(f"{dist}: no OpenSmash-v{ver}-{system}-x64.zip (tools/make_recomplauncher_zip.py)")

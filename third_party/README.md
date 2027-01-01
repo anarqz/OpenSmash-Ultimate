@@ -125,6 +125,11 @@ Used only by a PS5 build made with `build_launcher.py --infinity-lib` ([docs/PS5
   `#ifdef _MSC_VER` (checked against its main branch, October 2026). When you update opus,
   apply this change again unless upstream has made it.
 
+## infinity-sdk/
+
+A submodule, not a copy: the [Infinity SDK](https://github.com/InfinityMP/infinity-sdk) (MIT, with BearSSL in its Switch kit, MIT), whose
+`switch/` kit makes the patch for the Switch (`nx/README.md`). Pinned by commit; not changed here.
+
 ## Updating a library
 
 Take the new release's archive, repeat the selection above (the file lists come from the

@@ -134,6 +134,28 @@ class Release(unittest.TestCase):
         with self.assertRaises(SystemExit):   # (audited inside like the runtime's zips)
             M.manifest(self.dist, "v0.5.1", COMMIT)
 
+    def test_switch_patch(self):
+        """nx-patch.zip: in SHA256SUMS and audited, not in the manifest; built with the kit, signed only on a tag"""
+        self.zip("nx-patch.zip", {"patch.json": b"{}", "exefs/subsdk4": b"NSO0"})
+        m = M.manifest(self.dist, "v0.5.0", COMMIT)
+        self.assertNotIn("nx-patch.zip", json.dumps(m))
+        with open(os.path.join(self.dist, "SHA256SUMS")) as f:
+            self.assertIn(M.sha256(os.path.join(self.dist, "nx-patch.zip")) + "  nx-patch.zip", f.read().splitlines())
+        self.zip("nx-patch.zip", {"exefs/main.nso": b"NSO0"})
+        with self.assertRaises(SystemExit):
+            M.manifest(self.dist, "v0.5.0", COMMIT)
+        with open(os.path.join(M.ROOT, ".github", "workflows", "release.yml"), encoding="utf-8") as f:
+            flow = f.read()
+        switch, draft = flow[flow.index("\n  switch:"):].split("\n  draft:")
+        self.assertIn("submodules: true", switch)
+        self.assertIn("python third_party/infinity-sdk/switch/build.py make nx @sign", switch)
+        self.assertIn("KEY: ${{ github.ref_type == 'tag' && secrets.NX_KEY || '' }}", switch)
+        self.assertEqual(flow.count("secrets.NX_KEY"), 1)
+        self.assertIn("path: build/nx/opensmashmp/nx-patch.zip", switch)
+        self.assertLess(draft.index("name: nx-patch"), draft.index("make_release.py manifest"))
+        with open(os.path.join(M.ROOT, ".gitmodules"), encoding="utf-8") as f:
+            self.assertIn("path = third_party/infinity-sdk", f.read())
+
     def test_audit_finds_game_data(self):
         self.zip("opensmash-runtime-windows-x86-64-v2.zip", {"main.nso": b"NSO0", "keys/prod.keys": b"x",
                                                            "a.txt": b"header_key = " + b"0" * 64})
