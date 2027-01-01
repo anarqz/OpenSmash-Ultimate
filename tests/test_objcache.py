@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 import cc  # noqa: E402
 import codec_libs  # noqa: E402
+import glslang_lib  # noqa: E402
 import isa  # noqa: E402
 import objcache  # noqa: E402
 import recomp  # noqa: E402
@@ -189,6 +190,11 @@ class Folder(unittest.TestCase):
         write(self.runtime / 'recomp.h', '#pragma once\n#include <stdint.h>\n#include "lanes.h"\ntypedef int u32;\n')
         write(self.runtime / 'lanes.h', '#pragma once\ntypedef struct { u32 s[4]; } V128;\n')
         write(self.runtime / 'module.h', '#pragma once\n#include "recomp.h"\ntypedef struct RtModule RtModule;\n')
+        # (glslang's release where the made-up install would have it, which it has not: deps\glslang, unpacked in the
+        # checkout by a build whose prebuilt ssbu_glslang.dll was not out, would have recomp.link build that library too)
+        glslang = mock.patch.multiple(glslang_lib, INCLUDE=str(self.dir / 'glslang' / 'include'), LIBDIR=str(self.dir / 'glslang' / 'lib'))
+        glslang.start()
+        self.addCleanup(glslang.stop)
 
     def tearDown(self):
         objcache.compiler_id.cache_clear()
