@@ -100,7 +100,8 @@ class ImageLoadGuardTests(unittest.TestCase):
         src.write_text(HARNESS % {"function": function_source("image_load"), "lo": CSK_LO, "hi": CSK_HI,
                                   "lo2": COPY_LO, "hi2": COPY_HI,
                                   "from_csk": function_source(None, "static int from_csk(u64 from)"),
-                                  "csk_place": function_source(None, "static int csk_place(const char *described)")},
+                                  # (its definition, not the PS5 part's declaration before it)
+                                  "csk_place": function_source(None, "static int csk_place(const char *described) {")},
                        encoding="utf-8")
         cls.exe = Path(cls.tmp.name) / ("guard.exe" if os.name == "nt" else "guard")
         subprocess.run([compiler, "-std=c11", "-Wall", "-Werror", "-o", str(cls.exe), str(src)], check=True)

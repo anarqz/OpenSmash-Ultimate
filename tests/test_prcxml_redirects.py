@@ -125,8 +125,8 @@ HARNESS = r'''
 #include <string.h>
 typedef uint64_t u64; typedef uint32_t u32; typedef uint8_t u8;
 #define LOG(...) (printf("log: " __VA_ARGS__), printf("\n"))
-typedef struct { u64 ui_chara, base; int start; } Redirect;
-static Redirect redirects[64];
+#include "csk_roster.h"   /* (the runtime's table: Redirect, CSK_ROSTER_CAPACITY) */
+static Redirect redirects[CSK_ROSTER_CAPACITY];
 static u32 redirect_n;
 %(load)s
 /* argv: the list file; prints the redirect table after a plugin's (CSK) character and the list */
@@ -154,7 +154,7 @@ class RuntimeLoadsTheList(unittest.TestCase):
         src.write_text(HARNESS % {'load': function_source(source, 'static void load_prcxml_redirects(')}, encoding='utf-8')
         cls.exe = Path(cls.tmp.name) / ('load.exe' if os.name == 'nt' else 'load')
         crt = ['-D_CRT_SECURE_NO_WARNINGS'] if os.name == 'nt' else []   # (clang on Windows: the CRT's fopen/sscanf deprecation warnings, -Werror)
-        subprocess.run([compiler, '-std=c11', '-Wall', '-Werror', *crt, '-o', str(cls.exe), str(src)], check=True)
+        subprocess.run([compiler, '-std=c11', '-Wall', '-Werror', *crt, '-I', str(ROOT / 'runtime'), '-o', str(cls.exe), str(src)], check=True)
 
     @classmethod
     def tearDownClass(cls):
