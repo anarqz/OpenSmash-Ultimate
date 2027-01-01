@@ -79,8 +79,10 @@ class InfinityManifest(unittest.TestCase):
         by_id = {s['id']: s for s in settings()}
         networks = [c['set']['online_network'] for c in by_id['online_network']['choices']]
         self.assertEqual(networks, ['infinity', 'opensmash', 'offline'])
-        for sid in ('server_region', 'rooms_relay', 'max_ping'):
+        for sid in ('server_region', 'rooms_relay'):
             self.assertEqual(by_id[sid]['when'], {'online_network': 'opensmash'}, sid)
+        # (SmashMP's server pairs by the max ping too, OpenSmashMP maxping.rs: the game sends it to any lobby)
+        self.assertNotIn('when', by_id['max_ping'])
 
     def test_no_ticket_plays_offline(self):
         # (Infinity Launcher sets SSBU_NET_RELAY only when it signed the player in: without it the game would follow

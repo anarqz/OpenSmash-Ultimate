@@ -1022,9 +1022,6 @@
       ],
       "defaults": {
         "online_max_ping": "off"
-      },
-      "when": {
-        "online_network": "opensmash"
       }
     },
     {
