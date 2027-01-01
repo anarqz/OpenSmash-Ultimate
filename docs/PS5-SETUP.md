@@ -33,8 +33,8 @@ The source is in [`tools/ps5/installer/`](../tools/ps5/installer). It follows MK
 3. **Install.** The setup downloads SmashMP, sends your files and SmashMP's files, and has ShadowMountPlus add the title. If
    the game is open on the PS5, it asks you to close it first and waits.
 4. **Play.** Open SmashStation Ultimate on the PS5. The first start builds the game from your files and takes a long time.
-   To play on SmashMP's server: Settings > Online > Online network > Infinity, start the game again, then Settings >
-   Online > Sign in to Infinity.
+   To play on SmashMP's server: click the touchpad, choose Server > Infinity and sign in with your phone (a QR code),
+   then start the game again and select Online.
 
 ### Where things go on the PS5
 
