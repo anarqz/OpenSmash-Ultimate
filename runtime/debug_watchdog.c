@@ -19,6 +19,13 @@
 #include "debug_profile.h"
 #include "freeze_schedule.h"
 
+#ifdef __PROSPERO__
+/* The console has neither the profiler's walk of every thread's stack (debug_profile.c, linux/profile.c) nor a tracer to ask about. */
+static int ps5_no_thread_stacks(void (*line)(const char *text)) { line("  (not available on the PS5)\n"); return 0; }
+#define profile_dump_threads ps5_no_thread_stacks
+#define IsDebuggerPresent() 0
+#endif
+
 typedef unsigned long long U64;
 
 DWORD gfx_lock_owner(void), gfx_last_enter_thread(void), kernel_lock_owner(void), nv_lock_owner(void);

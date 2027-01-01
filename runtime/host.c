@@ -1671,7 +1671,7 @@ static void marks_taken(char *out, size_t n) {   /* (why not: what lies there no
 }
 #endif
 int rt_ww_fault(void *address);        /* (linux/win32.c; macos/memory.c) a write the protecting write watch takes */
-#if defined(__linux__) || defined(__PROSPERO__)
+#ifdef __linux__
 int rt_veh_fault(void *address, u64 pc, u64 sp);   /* (linux/win32.c) a write a registered exception handler takes */
 #endif
 void rt_thread_signal_stack(void);
@@ -1841,7 +1841,6 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
         guest_buffer_fault((uintptr_t)si->si_addr, &uc->uc_sigmask);
     if ((sig == SIGSEGV || sig == SIGBUS) && !writing) rt_read_guard_fault((uintptr_t)si->si_addr);   /* (a guarded read: does not return) */
     if ((sig == SIGSEGV || sig == SIGBUS) && si->si_code > 0 && writing && rt_ww_fault(si->si_addr)) return;
-    if ((sig == SIGSEGV || sig == SIGBUS) && writing && rt_veh_fault(si->si_addr, pc, sp)) return;   /* (the rollback's state map) */
     u64 addr = (u64)si->si_addr;
     static volatile pid_t reporter;
     pid_t me = (pid_t)GetCurrentThreadId(), none = 0;
@@ -3260,6 +3259,8 @@ static int game_open(int quiet) {
     /* (a library whose stores set marks writes to their table: without one its first store would end the game, saying nothing) */
 #ifdef _WIN32
     const int *marked = (const int *)(void *)GetProcAddress(lib, "ssbu_store_marks");
+#elif defined(__PROSPERO__)
+    const int *marked = NULL;   /* (the console's player has no library handle, and tools/ps5 builds it with SSBU_STORE_MARKS=0) */
 #else
     const int *marked = (const int *)dlsym(lib, "ssbu_store_marks");
 #endif

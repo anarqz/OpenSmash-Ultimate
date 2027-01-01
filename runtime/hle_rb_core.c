@@ -91,6 +91,14 @@ int rb_online_arena_decided(void) { return 0; }   /* (hle_online_delay.c) */
 int rb_mastery_take(MatchMastery *out, int me) { (void)me; memset(out, 0, sizeof *out); return 0; }   /* (hle_online_delay.c: no fight read here) */
 int rb_gn_fight_over(void) { return -1; }   /* (hle_online_delay.c, #686: no fight read here) */
 int rb_fight_counts(long long *frame, long long *rollbacks) { *frame = 0; *rollbacks = -1; return 0; }   /* (gpu_vk.c: a lost device's report) */
+int rb_online_watch_cut(void) { return 0; }   /* (hle_online_delay.c) */
+void rb_off_note(void) {}                     /* (hle_rb_watch.c) */
+void rb_thread_record(void *kthread) { (void)kthread; }   /* (kernel.c: hle_rb_state.c is the desktop's) */
+void *rb_thread_ended(void) { return NULL; }              /* (kernel.c: no scratch stack here) */
+/* The fight's numbering wraps below (ring_on) are the desktop's: here the game's own functions run as they are. */
+GuestFn f_7101789230_orig, f_7101ee9990_orig;
+void hle_wrap_7101789230(Cpu *c) { f_7101789230_orig(c); }
+void hle_wrap_7101ee9990(Cpu *c) { f_7101ee9990_orig(c); }
 #else
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>

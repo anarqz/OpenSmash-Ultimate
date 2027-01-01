@@ -57,7 +57,7 @@ def build_runtime_archive(kit, output, jobs, shader_sdk=None, *, console_player=
     sources += [RUNTIME / "linux/eh.cpp", RUNTIME / "ps5/landing.cpp", RUNTIME / "linux/win32.c", RUNTIME / "ps5/conditions.c",
                 RUNTIME / "macos/memory.c", RUNTIME / "ps5/player_platform.c", RUNTIME / "linux/upnp.c", RUNTIME / "ps5/resolver.c",
                 RUNTIME / "net_nex_core.c", RUNTIME / "net_nex_match.c", RUNTIME / "net_nex_ranked.c",
-                RUNTIME / "net_results.c",
+                RUNTIME / "net_results.c", RUNTIME / "net_discord_core.c",
                 RUNTIME / "ps5/display_surface.c", RUNTIME / "ps5/services.c", RUNTIME / "ps5/shader_writer.c",
                 RUNTIME / "ps5/mod_browser.c", RUNTIME / "ps5/mod_images.c", RUNTIME / "ps5/live_skins.c",
                 RUNTIME / "ps5/settings_view.c",
@@ -115,6 +115,10 @@ def build_runtime_archive(kit, output, jobs, shader_sdk=None, *, console_player=
                 flags += ["-DSSBU_HAVE_VULKAN", "-DSSBU_STATIC_GLSLANG",
                           "-I", RUNTIME.parent / "third_party/vulkan-headers/include"]
             subprocess.run([*cc, *flags, "-c", source, "-o", obj], check=True)
+            if source.name == "hle_zstd.c":
+                # Its zstd 1.3.5 is the game's block decoder only; the launcher links the kit's libzstd under the same
+                # names. Only the installer stays global.
+                subprocess.run(["objcopy", "--keep-global-symbol=zstd_native_install", obj], check=True)
             return obj
 
         with ThreadPoolExecutor(max_workers=jobs) as pool:

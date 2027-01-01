@@ -31,6 +31,17 @@ char *brps64_compiler_getcwd(char *buffer, size_t len) {
     return buffer;
 }
 
+/* LLVM's Support library (native-compile-link.o rebuilt from source) names four C library functions the
+ * console's modules do not export. The compiler uses none of them for its work: no user database, no
+ * memory advice, no heap size report, no child processes whose signal it would name. */
+struct passwd;
+int getpwnam_r(const char *name, struct passwd *pwd, char *buf, size_t len, struct passwd **result) {
+    (void)name; (void)pwd; (void)buf; (void)len; *result = NULL; return ENOENT;
+}
+int posix_madvise(void *addr, size_t len, int advice) { (void)addr; (void)len; (void)advice; return 0; }
+void *sbrk(intptr_t increment) { (void)increment; errno = ENOMEM; return (void *)-1; }
+char *strsignal(int sig) { (void)sig; return (char *)"signal"; }
+
 /* The target libc++ asks for _PC_PATH_MAX before allocating its getcwd buffer. */
 __attribute__((visibility("hidden")))
 long __wrap_pathconf(const char *path, int name) {
