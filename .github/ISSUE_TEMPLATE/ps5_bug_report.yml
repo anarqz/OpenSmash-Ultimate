@@ -1,0 +1,65 @@
+name: PS5 bug report
+description: Report an SSU build, launch or gameplay problem on PS5.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue will be public.** Never attach game files, DLC, keys, saves, account files, a complete app folder or a memory dump.
+        Save the relevant logs as soon as possible. SSU 1.0.6 and later keep one previous run. On older releases, copy the logs before reopening SSU.
+  - type: input
+    id: version
+    attributes:
+      label: SSU release
+      placeholder: "1.0.8"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: PS5 model, firmware and ShadowMount version
+      placeholder: "PS5 Pro, 14.42, ShadowMountPlus version if known"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did it happen?
+      options:
+        - Setup or backup detection
+        - First build or resume
+        - Returning to a completed build
+        - Game crash or freeze
+        - Graphics, audio or performance
+        - Controllers or settings
+        - Online or sign-in
+        - GameBanana or installed mods
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can someone reproduce it?
+      description: Include the last screen or module, any error code and whether this was the first launch after building or updating. For a match, include fighters, stage and player count.
+      placeholder: |
+        1. Open SSU from Home.
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: content
+    attributes:
+      label: Game and mod details
+      description: List the game update version, whether DLC or mods were enabled, and any GameBanana links, filenames and costume slots that matter. Leave out paths and account details.
+  - type: textarea
+    id: log
+    attributes:
+      label: Relevant log lines (optional)
+      description: |
+        Open /data/homebrew/PPSA96505/SSU Log/ and check launch.log for setup or builds. For gameplay, check player.log and player-stdout.log.
+        If the screen says “Player memory permission denied”, include the Player loader lines and result codes from launch.log.
+        For update detection, include the Update check line and the on-screen message. In 1.0.6 and later, check previous/ if SSU was reopened once. For crashes, include the matching run from faults.log and last-crash.txt or last-stopped.txt if present.
+        If the app folder is read-only, check /data/SSU Log/. Version 1.0.4 and earlier used /data/opensmash/.
+        Paste only the lines around the error. Check DLC filenames and remove personal details, usernames, network addresses, session details and keys.
+      render: text

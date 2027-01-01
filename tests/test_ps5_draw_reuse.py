@@ -39,6 +39,7 @@ static u64 gpu_va_to_guest(u64 va) {
     return (uintptr_t)(memory + (va & 0x3fff));
 }
 static u64 gpu_va_contiguous(u64 va, u32 n) { return 0; }
+#define gpu_va_contig gpu_va_contiguous   /* (as gpu_vk.c names it on the PS5) */
 static int middle(void *addr, u32 n) {
     u8 *p = addr;
     return p < memory + 8192 && p+n > memory+4096;

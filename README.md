@@ -59,6 +59,10 @@ You need your own copy of the game, version 13.0.5, dumped from your own Switch,
 
 UI language: the launcher and external menu offer English, Simplified Chinese, Japanese, Korean, Spanish, French and German, with a shared **Interface language** setting. See [UI languages and translation guide](docs/LOCALIZATION.md) for adding a language or translating new UI text.
 
+## PS5
+
+The PS5 player (SmashStation Ultimate's port) builds from this tree: `tools/ps5/` holds its launcher and build scripts, `runtime/ps5/` its platform code, and the PC tools it shares run there too. See [Building the PS5 player](docs/PS5.md) for the host setup, the build, the port's tests and playing on Infinity.
+
 ## `ssbu-recomp/`
 
 [`ssbu-recomp/`](ssbu-recomp/) holds ssbu-recomp as it was imported, with its history, so `git log` and `git blame` still show who wrote what. Its parts move out of the folder as they are ported to the root runtime, and the folder goes when it is empty. Material taken from the game was removed from every commit of its history on import.

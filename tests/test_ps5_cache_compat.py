@@ -10,7 +10,7 @@ import unittest
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path[:0] = [str(TOOLS), str(TOOLS / "ps5/launcher")]
 from cache_compat import PREVIOUS, compatible
-from lift import ANY_SP, Lifter, landing_starts
+from lift import ANY_SP, Lifter
 from startup_build import cached_unit
 
 
@@ -61,17 +61,25 @@ class VerifiedResume(unittest.TestCase):
 
 
 class ExceptionLookup(unittest.TestCase):
+    """The landing pads' index (the fork's Lifter.pad_at, in place of SmashStation's landing_starts): the linear
+    search's answers at every return address."""
+    @staticmethod
+    def lifter(sites, indexed, fstart=8, fend=420):
+        lifter = Lifter(b"", set(), base=0)
+        lifter.sites, lifter.fstart, lifter.fend = sites, fstart, fend
+        lifter._pad_at = None if indexed else False   # (None: made at the first call; False: the linear search)
+        return lifter
+
     def test_all_boundaries_match_the_linear_path(self):
         sites = [(i * 16, i * 16 + 12, (i % 2) * ANY_SP + i * 4) for i in range(128)]
-        linear = SimpleNamespace(sites=sites, site_starts=None, fstart=8, fend=420, base=0)
-        indexed = SimpleNamespace(**vars(linear))
-        indexed.site_starts = landing_starts(sites)
-        self.assertIsNotNone(indexed.site_starts)
-        for ret in range(0, 2080):
-            self.assertEqual(Lifter.landing(indexed, ret, "call"), Lifter.landing(linear, ret, "call"))
+        indexed, linear = self.lifter(sites, True), self.lifter(sites, False)
+        self.assertIsNot(indexed._pad_index(), False)
+        for ret in range(0, 2080, 4):   # (return addresses: each an instruction's)
+            self.assertEqual(indexed.landing(ret, "call"), linear.landing(ret, "call"))
 
-    def test_unsorted_empty_and_overlapping_ranges_keep_the_old_path(self):
+    def test_unsorted_empty_and_overlapping_ranges_match_the_linear_path(self):
         ordered = [(i * 4, i * 4 + 4, 1) for i in range(50)]
-        self.assertIsNotNone(landing_starts(ordered))
         for other in ([], ordered[:3], ordered[::-1], ordered + [(199, 203, 2)], ordered + [(200, 200, 0)]):
-            self.assertIsNone(landing_starts(other))
+            indexed, linear = self.lifter(other, True, 0, 400), self.lifter(other, False, 0, 400)
+            for ret in range(0, 420, 4):
+                self.assertEqual(indexed.landing(ret, "call"), linear.landing(ret, "call"))

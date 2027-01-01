@@ -4,6 +4,7 @@ Uses only synthetic Maxwell shader words and GPFIFO command buffers (no game fil
 """
 from pathlib import Path
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 import cc  # noqa: E402
 
-HAVE_CLANG = os.name == 'nt' and (os.path.exists(cc.CLANG) or shutil.which(cc.CLANG) is not None)
+HAVE_CLANG = ((os.name == 'nt' and (os.path.exists(cc.CLANG) or shutil.which(cc.CLANG))) or
+              (sys.platform == 'linux' and platform.machine() == 'x86_64' and shutil.which('clang')))
 
 
 def compile_and_run(source):
@@ -23,11 +25,13 @@ def compile_and_run(source):
         c_file = path / 'harness.c'
         exe_file = path / 'harness.exe'
         c_file.write_text(source, encoding='utf-8')
-        compile_cmd = [
-            cc.CLANG, '/nologo', '/O1', *cc.LINK_FLAGS, *cc.CFLAGS,
-            str(c_file), '/Fo' + directory + os.sep, '/Fe' + str(exe_file),
-            '/link', *cc.LINK_OPTIONS,
-        ]
+        if os.name == 'nt':
+            compile_cmd = [cc.CLANG, '/nologo', '/O1', *cc.LINK_FLAGS, *cc.CFLAGS,
+                           str(c_file), '/Fo' + directory + os.sep, '/Fe' + str(exe_file), '/link', *cc.LINK_OPTIONS]
+        else:
+            compile_cmd = ['clang', '-std=gnu11', '-O1', '-fdeclspec', '-ffunction-sections',
+                           '-fdata-sections', '-Wl,--gc-sections', '-Iruntime', '-Iruntime/macos/include',
+                           '-Iruntime/linux/include', str(c_file), 'runtime/linux/win32.c', '-lm', '-pthread', '-o', str(exe_file)]
         built = subprocess.run(compile_cmd, cwd=ROOT, capture_output=True, text=True)
         if built.returncode != 0:
             raise AssertionError('harness failed to compile:\n' + built.stdout + built.stderr)
@@ -38,7 +42,7 @@ def compile_and_run(source):
             )
 
 
-@unittest.skipUnless(HAVE_CLANG, "Windows with clang-cl only (deps\\llvm, or Visual Studio's C++ Clang tools)")
+@unittest.skipUnless(HAVE_CLANG, "needs clang-cl on Windows or clang on x86-64 Linux")
 class GpuHotpathTests(unittest.TestCase):
     def test_shader_fast_decode_and_scanners_equivalence(self):
         src = r"""
@@ -196,17 +200,23 @@ int main(void) {
 #define VA_CONTIG   0x10000000ull
 #define VA_SPLIT    0x20000000ull
 #define VA_CMD      0x30000000ull
+#define VA_PAGED    0x003ff000ull /* cross a page-directory boundary */
 
 static u8 *contig_mem;
 static u8 *split_p0;
 static u8 *split_p1;
 static u32 *cmd_mem;
+static u64 paged[3];
 
 static u64 mock_rb_bytes;
 static u64 mock_stream_bytes;
 static u32 mock_stream_calls;
 
 u64 gpu_va_to_guest(u64 va) {
+    if (va >= VA_PAGED && va < VA_PAGED + sizeof paged / sizeof *paged * 0x1000) {
+        u64 base = paged[(va - VA_PAGED) >> 12];
+        return base ? base + (va & 0xfff) : 0;
+    }
     if (va >= VA_CONTIG && va < VA_CONTIG + 0x4000)
         return (u64)(uintptr_t)(contig_mem + (va - VA_CONTIG));
     if (va >= VA_SPLIT && va < VA_SPLIT + 0x1000)
@@ -253,6 +263,15 @@ GfxBackend gfx_backend = {
     .display_output = mock_disp,
 };
 
+#ifdef TEST_PS5_COPIES
+#define __PROSPERO__ 1
+static int checked_lists;
+static int rt_checked_guest_buffer(void *local, const void *guest, size_t size, int compare, uint64_t *fault) {
+    ++checked_lists;
+    memcpy(local, guest, size);
+    return 0;
+}
+#endif
 #include "gpu.c"
 
 static u32 hdr(u32 mode, u32 sub, u32 method, u32 count) {
@@ -395,10 +414,58 @@ int main(void) {
         return 8;
     }
     if (channels[1].sub[0]->regs[0x500] != 49 || channels[1].sub[0]->regs[0x501] != 149) return 9;
+    /* Identical endpoints can surround a remapped or absent page. A command
+     * packet that crosses a remap must use the actual second page, and a list
+     * with a hole must have no side effects on the next valid list. */
+    paged[0] = (u64)(uintptr_t)contig_mem;
+    paged[1] = paged[0] + 0x1000;
+    paged[2] = paged[0] + 0x2000;
+    if (gpu_va_contiguous(VA_PAGED + 7, 0x2000) != paged[0] + 7) return 10;
+    if (gpu_va_contiguous(VA_PAGED, 0) || gpu_va_contiguous(UINT64_MAX - 3, 8) ||
+        gpu_va_contiguous((1ull << 40) - 4, 8)) return 11;
+    paged[1] = (u64)(uintptr_t)split_p0;
+    if (gpu_va_contiguous(VA_PAGED + 7, 0x2000)) return 12;
+    *(u32 *)(contig_mem + 0xffc) = hdr(0, 0, 0, 1);
+    *(u32 *)split_p0 = CLASS_3D;
+    u64 entries[] = {gpfifo_entry(VA_PAGED + 0xffc, 2), gpfifo_entry(VA_CMD, 2)};
+    gpu_submit(2, entries, 1);
+    if (!channels[2].sub[0] || channels[2].sub[0]->cls != CLASS_3D) return 13;
+    paged[1] = 0;
+    if (gpu_va_contiguous(VA_PAGED, 0x2004)) return 14;
+    *(u32 *)contig_mem = hdr(0, 0, 0, 1);
+    ((u32 *)contig_mem)[1] = CLASS_3D;
+    entries[0] = gpfifo_entry(VA_PAGED, 0x801);
+    cmd_mem[0] = hdr(0, 1, 0, 1);
+    cmd_mem[1] = CLASS_DMA;
+    gpu_submit(3, entries, 2);
+    if (channels[3].sub[0] || !channels[3].sub[1] || channels[3].sub[1]->cls != CLASS_DMA) return 15;
+#ifdef TEST_PS5_COPIES
+    /* A previously copied packet must not survive a remap or a new submission. */
+    int prior = checked_lists;
+    memset(cmd_mem, 0, 8192);
+    cmd_mem[0] = hdr(0, 2, 0, 1);
+    cmd_mem[1] = CLASS_DMA;
+    u64 wide = gpfifo_entry(VA_CMD, 2048);
+    gpu_submit(4, &wide, 1);
+    cmd_mem[0] = hdr(0, 3, 0, 1);
+    cmd_mem[1] = CLASS_3D;
+    gpu_submit(4, &wide, 1);
+    if (checked_lists != prior+2 || !channels[4].sub[2] || channels[4].sub[2]->cls != CLASS_DMA ||
+        !channels[4].sub[3] || channels[4].sub[3]->cls != CLASS_3D) return 18;
+    cmd_mem[0] = hdr(0, 1, 0, 1);
+    cmd_mem[1] = CLASS_DMA;
+#endif
+    gpu_release_channels();
+    gpu_release_channels();
+    if (channels[1].sub[0] || channels[3].sub[1]) return 16;
+    gpu_submit(3, &entries[1], 1);
+    if (!channels[3].sub[1] || channels[3].sub[1]->cls != CLASS_DMA) return 17;
+    gpu_release_channels();
     return 0;
 }
 """
         compile_and_run(src)
+        compile_and_run("#define TEST_PS5_COPIES 1\n" + src)
 
 
 if __name__ == '__main__':

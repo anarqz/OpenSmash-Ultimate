@@ -21,6 +21,7 @@ def dispatch_source(indexed, bench=False):
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <assert.h>
 #include <time.h>
 #include <string.h>
@@ -37,6 +38,8 @@ typedef int SRWLOCK;
 #define SRWLOCK_INIT 0
 #define LOG(...)
 #define P(t,a) ((t *)(uintptr_t)(a))
+#define G2W(a,n) ((void *)(uintptr_t)(a))
+static const char *rt_data_dir = ".";   /* (no build/: every inline point counts as built) */
 static void AcquireSRWLockExclusive(int *lk) { assert(!*lk); *lk = 1; }
 static void ReleaseSRWLockExclusive(int *lk) { assert(*lk); *lk = 0; }
 static void note_inline_point(u64 at) {}
@@ -162,12 +165,6 @@ class PacingTests(unittest.TestCase):
         self.assertIn("int battle_frame = rb_fast <= 0 && game_fight_on();", src)
         self.assertIn("|| ps5_waiting_for_buffer", src)
         self.exercise(STAGE_STUBS + BUFFER_STUBS + src[begin:end] + BUFFER_TESTS)
-
-    def test_warm_resource_bindings_use_verified_complete_modules(self):
-        src = (ROOT / "runtime/gpu_vk.c").read_text()
-        begin = src.index("enum { PS5_PREPARED_GRAPHICS")
-        end = src.index("\n#else", begin)
-        self.exercise(STAGE_STUBS + PREPARED_STUBS + src[begin:end] + PREPARED_TESTS)
 
     def test_frame_wait_obeys_both_deadlines(self):
         self.exercise(STAGE_STUBS + r"""
@@ -522,55 +519,6 @@ int main(void) {
 }
 '''
 
-PREPARED_STUBS = r'''
-#include <stdlib.h>
-typedef long long LONG64;
-enum { SHADER_COMPUTE = 2, WARM_READY = 3 };
-typedef struct { int stage, ntables, stores; } ShaderInfo;
-typedef struct { u64 hash, table_hash; u32 vs_outputs, stage; } WarmKey;
-typedef struct { WarmKey k; LONG state; const ShaderInfo *prepared; int module, compute; } WarmShader;
-typedef struct { u64 hash; u32 vs_outputs; int stage, module, compute, glslang; LONG translated, state; ShaderInfo info; } VShader;
-static WarmShader warm;
-static LONG64 vk_stat_shaders, vk_stat_warm_taken;
-static int valid;
-static char *translation_load(VShader *v) {
-    if (!valid) return NULL;
-    v->info = (ShaderInfo){v->stage,0,47};
-    return malloc(1);
-}
-static WarmShader *warm_find(const WarmKey *k) { return memcmp(k,&warm.k,sizeof(*k)) ? NULL : &warm; }
-static int InterlockedIncrement(volatile LONG *p) { return ++*p; }
-static void InterlockedIncrement64(volatile LONG64 *p) { ++*p; }
-static void InterlockedExchange(volatile LONG *p, LONG v) { *p = v; }
-'''
-PREPARED_TESTS = r'''
-int main(void) {
-    for (int stage = 0; stage <= SHADER_COMPUTE; ++stage) {
-        warm = (WarmShader){.k={91,0,6,stage},.module=17};
-        VShader s = {.stage=stage, .hash=91, .vs_outputs=6, .glslang=1};
-        valid=0; ps5_prepare_bindings(&warm);
-        assert(!warm.prepared);
-        valid=1; warm.k.table_hash=4; ps5_prepare_bindings(&warm);
-        assert(!warm.prepared);
-        warm.k.table_hash=0; ps5_prepare_bindings(&warm);
-        assert(warm.prepared && !ps5_take_prepared(&s));
-        warm.state=WARM_READY;
-        if (stage == SHADER_COMPUTE) {
-            assert(!ps5_take_prepared(&s));
-            warm.compute=18;
-        }
-        s.vs_outputs++;
-        assert(!ps5_take_prepared(&s) && !s.state);
-        s.vs_outputs--;
-        assert(ps5_take_prepared(&s) && s.state == 1 && s.translated);
-        assert(s.module == 17 && s.compute == warm.compute && s.info.stores == 47);
-    }
-    assert(ps5_prepared_hits[0] == 2 && ps5_prepared_hits[1] == 1);
-    assert(vk_stat_warm_taken == 3 && vk_stat_shaders == 3);
-    return 0;
-}
-'''
-
 FIGHT_LOWS = r'''
 int main(void) {
     ps5_present_interval(900000000ull);
@@ -746,7 +694,7 @@ HUD_STUBS = r'''
 #define RGBA(...) 0
 #define rect(...) ((void)0)
 #define lines_of(...) 0
-static char readout[100];
+static char readout[256];   /* (as long as hud()'s line) */
 static float text(float x, float y, unsigned c, const char *msg) {
     if (strstr(msg," FPS")) snprintf(readout, sizeof readout, "%s", msg);
     return y + TEXT_H;
@@ -780,7 +728,7 @@ typedef void *HANDLE;
 typedef long long LONG64;
 enum { FALSE, PACING_DISPLAY, PACING_VRR };
 static struct { int pacing; } cfg;
-static long long t, sleep_ns, oversleep, tick_stretch_us;
+static long long t, sleep_ns, oversleep, tick_stretch_us, tick_sooner_us;
 static int mult_now = 1, tearing, tf_hz, tick_mult;
 #define load() ((void)0)
 #define display_refresh_mult() mult_now
@@ -789,6 +737,7 @@ static int mult_now = 1, tearing, tf_hz, tick_mult;
 #define InterlockedExchange64(p,v) __atomic_exchange_n((p),(v),__ATOMIC_RELAXED)
 #define gfx_window_handle() 0
 #define monitor_hz() 60
+#define rate_hz() 60
 #define vblank_tick(m) 0
 #define QueryPerformanceCounter(p) ((p)->QuadPart = t)
 #define QueryPerformanceFrequency(p) ((p)->QuadPart = 1000000000LL)

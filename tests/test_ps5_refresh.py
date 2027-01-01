@@ -4,6 +4,9 @@ import os
 import subprocess
 import tempfile
 import unittest
+import os
+if os.name == "nt":   # (the fork's Windows suite finds these too: they build with cc and POSIX paths, docs/PS5.md)
+    raise unittest.SkipTest("the PS5 port's tests run on Linux")
 
 ROOT = Path(__file__).resolve().parents[1]
 

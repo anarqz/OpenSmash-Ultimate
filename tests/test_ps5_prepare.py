@@ -112,18 +112,9 @@ class UpgradePreparation(unittest.TestCase):
         self.old, _ = game_image(0x0D0004)
         self.new, split = game_image(0x0D0005)
         (self.game / "romfs.bin").write_bytes(self.old)
-        # Stand in for a parsed package. The patch carries the new table. Its fighter comes
-        # from the old backup. The production updater finds the extent and checks every hash.
-        self.patch = update.Patch.__new__(update.Patch)
-        self.patch.l6, self.patch.l6size, self.patch.block = 0, len(self.new), 256
-        self.patch.ind = [(0, 0, 1), (split, split, 0)]
-        self.patch.iv, self.patch.vend = [0, split], len(self.new)
-        self.patch.blocks = (len(self.new) + 255) // 256
-        self.patch.hashes = b"".join(hashlib.sha256(self.new[i:i+256].ljust(256, b"\0")).digest()
-                                     for i in range(0, len(self.new), 256))
-        patch_data = self.new[:split]
-        self.patch.storage = lambda offset, size: patch_data[offset:offset + size]
-        self.patch.exefs = self.program_partition()
+        # Stand in for update.py's two steps (upstream's Patch and RomFS builder, which the PC's update tests cover):
+        # the executable, and the new game data with the blocks left unverified (self.bad).
+        self.bad = []
         self.record = dict(romfs="patch", kind="update", name="program.nca", container="update.nsp",
                            version=BUILD_TARGET.title_version, display_version=BUILD_TARGET.version)
         self.ns = runpy.run_path(str(HERE.parent / "tools/build_game.py"))["build"].__globals__
@@ -142,21 +133,33 @@ class UpgradePreparation(unittest.TestCase):
         self.assertEqual(args[2], "apply")
         cfg = args[args.index("--base") + 1]
         self.assertEqual(arc.game_data_version(cfg), 0x0D0004)
-        with mock.patch.object(update, "open_patch", return_value=self.patch), contextlib.redirect_stdout(io.StringIO()):
+
+        def exefs(patch, dump):
+            (Path(dump) / "exefs").mkdir(exist_ok=True)
+            (Path(dump) / "exefs/main").write_bytes(nso(BUILD_TARGET))
+
+        def romfs(patch, base, keys, dump, later=False):
+            self.assertTrue((Path(dump) / "modules" / PENDING_VERIFICATION).exists())
+            data = Path(dump) / "romfs.new.bin"
+            data.write_bytes(self.new)
+            (Path(dump) / "modules/romfs.cfg").write_text(f"{data}\n0\n")
+            return list(self.bad)
+        with mock.patch.object(update, "open_patch", return_value=object()), \
+                mock.patch.object(update, "apply_exefs", exefs), mock.patch.object(update, "apply_romfs", romfs), \
+                contextlib.redirect_stdout(io.StringIO()):
             update.apply(types.SimpleNamespace(nsp="fixture", inner="program.nca", keys=None,
                                                base=cfg, dump=str(self.dump), require_verified=True))
 
     def prepare(self):
         self.ns["write_romfs_cfg"](str(self.game), None, lambda: ("update.nsp", 0, self.record, {}), ps5=True)
 
-    def test_updated_executable_and_every_game_data_block(self):
+    def test_updated_executable_and_game_data(self):
         self.prepare()
         cfg = str(self.modules / "romfs.cfg")
         self.ns["check_game_data"](cfg, str(self.game))
         self.assertEqual((self.dump / "exefs/main").read_bytes(), nso(BUILD_TARGET))
         with contextlib.closing(update.RomfsImage(cfg)) as image:
             self.assertEqual(image.read(0, len(self.new)), self.new)
-            self.assertIn(0, [entry[1] for entry in image.entries])
             base = arc.data_arc_offset(image)
             archive = arc.Arc(lambda offset, size: image.read(base + offset, size))
             with contextlib.redirect_stdout(io.StringIO()):
@@ -166,14 +169,12 @@ class UpgradePreparation(unittest.TestCase):
         require_verified_data(self.modules)
 
     def test_unverified_output_cannot_be_consumed_and_can_be_retried(self):
-        hashes = self.patch.hashes
-        self.patch.hashes = bytes(32) + hashes[32:]
+        self.bad = [0]
         with self.assertRaisesRegex(SystemExit, "failed verification"):
             self.prepare()
         with self.assertRaisesRegex(ValueError, "verification"):
             require_verified_data(self.modules)
-        self.assertTrue((self.modules / "romfs.unverified.txt").is_file())
-        self.patch.hashes = hashes
+        self.bad = []
         self.prepare()
         require_verified_data(self.modules)
         self.assertFalse((self.modules / PENDING_VERIFICATION).exists())

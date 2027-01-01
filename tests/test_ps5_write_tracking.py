@@ -41,6 +41,7 @@ PRELUDE = """
 typedef unsigned long long u64;
 typedef unsigned u32;
 static u64 gpu_va_contiguous(u64 address, u64 size) { return size ? address : 0; }
+#define gpu_va_contig gpu_va_contiguous   /* (as gpu_vk.c names it on the PS5) */
 static void kept_written(u64 low, u64 high) { (void)low; (void)high; }
 """
 

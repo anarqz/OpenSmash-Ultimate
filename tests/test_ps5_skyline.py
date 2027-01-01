@@ -109,18 +109,8 @@ class UnwindTests(TestCase):
         size = len(words) * 4
         return module, size, plugin_eh.describe(module, 0, size)
 
-    def test_helper_using_callers_stack_retains_entry_sp(self):
-        # add x29, sp, #512 ; ret. The helper never allocated a frame.
-        module, size, frame = self.frame([0x910803FD, 0xD65F03C0])
-        self.assertEqual(frame, (4, plugin_eh.SP, 0, {}))
-        at, data, header = plugin_eh.tables(module, [(0, size)])
-        self.assertEqual((at, header), (0x1000, 20))
-        self.assertIn(b"\x41\x0c\x1f\x00", data)
-
-    def test_above_frame_reference_preserves_local_sp_delta(self):
-        # sub sp, sp, #32 then compute a pointer into the caller's frame.
-        _, _, frame = self.frame([0xD10083FF, 0x910803FD, 0xD65F03C0])
-        self.assertEqual(frame, (8, plugin_eh.SP, 32, {}))
+    # (A helper whose x29 points into its caller's frame: this tree keeps upstream OpenSmash's answer, in
+    # plugin_eh.fde, the same for the PC's plugins and the PS5's; SmashStation's own, in describe, is not taken.)
 
     def test_normal_stack_frame_still_uses_fp(self):
         # stp x29, x30, [sp, #-16]! then mov x29, sp.

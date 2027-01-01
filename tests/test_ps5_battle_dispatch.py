@@ -23,6 +23,7 @@ class BattleDispatch(unittest.TestCase):
         host = (ROOT / "runtime/host.c").read_text()
         lookup = host[host.index("#define LOOKUP_CACHE "):host.index("void rt_call(Cpu *c, u64 guest_addr) {")]
         src = r"""
+#include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
 #include "recomp.h"

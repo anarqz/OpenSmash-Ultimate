@@ -15,7 +15,7 @@ Use an x86-64 Linux system or WSL2 with a Linux filesystem and Python 3.12. The 
 sudo apt-get install python3.12-venv clang build-essential fonts-dejavu-core
 python3.12 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r tools/ps5/requirements.txt
 export BRPS64="$(realpath ../BRPS64)"
 export KIT="$BRPS64/.deps/ps5-kit"
 export SDK="$BRPS64/.deps/console-sdk"

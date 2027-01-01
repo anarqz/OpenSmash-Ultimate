@@ -15,6 +15,9 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import os
+if os.name == "nt":   # (the fork's Windows suite finds these too: they build with cc and POSIX paths, docs/PS5.md)
+    raise unittest.SkipTest("the PS5 port's tests run on Linux")
 from unittest.mock import Mock, patch
 import zipfile
 
