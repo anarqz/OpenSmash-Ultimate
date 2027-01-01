@@ -93,6 +93,9 @@ int rb_gn_fight_over(void) { return -1; }   /* (hle_online_delay.c, #686: no fig
 int rb_fight_counts(long long *frame, long long *rollbacks) { *frame = 0; *rollbacks = -1; return 0; }   /* (gpu_vk.c: a lost device's report) */
 int rb_online_watch_cut(void) { return 0; }   /* (hle_online_delay.c) */
 void rb_off_note(void) {}                     /* (hle_rb_watch.c) */
+/* No rollback here: the games this one plays with are told so (hle_rb_watch.c's off_thread, once this game has signed in),
+ * and a PC's rollback leaves the match to the game's own netcode at once instead of waiting for an answer (online_setup_try). */
+__attribute__((constructor)) static void rb_off_here(void) { void rbw_off_here(void); rbw_off_here(); }
 void rb_thread_record(void *kthread) { (void)kthread; }   /* (kernel.c: hle_rb_state.c is the desktop's) */
 void *rb_thread_ended(void) { return NULL; }              /* (kernel.c: no scratch stack here) */
 /* The fight's numbering wraps below (ring_on) are the desktop's: here the game's own functions run as they are. */

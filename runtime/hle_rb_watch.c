@@ -165,6 +165,9 @@ void rbw_name_send(unsigned ip) { if (rbw_on()) name_send(ip, RBW_NAME); }   /* 
 void rb_off_note(void);   /* (hle_rb_core.c) */
 static DWORD WINAPI off_thread(LPVOID a) {
     (void)a;
+#ifdef __PROSPERO__
+    while (!net_configured()) Sleep(1000);   /* (the PS5's network is configured once its player has signed in: net_relay.c) */
+#endif
     if (!net_configured()) return 0;
     for (;;) {
         u32 ips[8];
