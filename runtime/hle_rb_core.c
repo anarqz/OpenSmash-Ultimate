@@ -23,6 +23,7 @@
  * built for Windows, Linux and macOS (on by default online there too since 0.6.4: kernel.c, kernel_rb_auto_allowed).
  * Elsewhere these stand-ins keep the other files and the wraps (hle_rb_wraps.c) as they are with
  * it off. */
+#include <stdlib.h>
 #include <string.h>
 #include "host.h"
 #include "net_results.h"   /* (MatchMastery: rb_mastery_take) */
@@ -78,7 +79,18 @@ void rb_guest_writing(void *p, u64 n) { (void)p; (void)n; }   /* (hle_rb_state.c
 int rb_page_cold(const void *p) { (void)p; return 0; }
 int net_match_on(void) { return 0; }
 void rb_shadow_note(u64 at, u64 size) { (void)at; (void)size; }
-int rb_net_fixed_clock(void) { return 0; }
+/* (#181) FIXCLOCK (hle_env.c) as a PC has it for a match the game's own netcode plays: an Online or an arena's one (the
+ * match block's melee mode, 14 or 20) while the game talks to other players (the last test of the PC's net_match_on), so
+ * a PC and this game read the same time of day (Smashville). net_match_on above stays 0: host.c's net_match_now, the
+ * renderer's, reads it. SSBU_RB_FIXCLOCK=0: the real clock always. */
+int net_recent_peers(u32 *out, int max, u32 within_ms);   /* (net.h) */
+int rb_net_fixed_clock(void) {
+    static int on = -1;
+    u32 others[8];
+    if (on < 0) { const char *e = getenv("SSBU_RB_FIXCLOCK"); on = !(e && !strcmp(e, "0")); }
+    u8 mode = ld8(0x71052c51b0ull);   /* (MELEE_INFO) */
+    return on && (mode == 14 || mode == 20) && net_recent_peers(others, 8, 15000) > 0;
+}
 int rb_online_match_now(void) { return 0; }   /* (hle_online_delay.c) */
 int rb_net_fight_now(void) { return 0; }      /* (ipc_vi.c: low_latency's hold) */
 #include "net_ping.h"
