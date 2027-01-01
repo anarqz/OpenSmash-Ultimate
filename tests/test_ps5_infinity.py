@@ -634,7 +634,10 @@ class Network(unittest.TestCase):
     def test_touchpad_opens_the_overlay_and_the_tile_signs_nobody_in(self):
         menu = (ROOT / "runtime/gpu_menu.c").read_text(encoding="utf-8")
         self.assertIn('ps5_service_open("overlay", 0)', menu)
-        self.assertIn("!ps5_gameplay_input()", menu)   # (not in a fight)
+        gate = menu[menu.index("(guide & 8) && !(guide_held & 14)"):menu.index('ps5_service_open("overlay", 0)')]
+        self.assertIn("!game_fight_on()", gate)   # (not in a fight: its ready-go flag)
+        # (not the FighterManager's presence: the game keeps it in the menus, so the touchpad did nothing on a PS5)
+        self.assertNotIn("ps5_gameplay_input", gate)
         services = (ROOT / "runtime/ps5/services.c").read_text(encoding="utf-8")
         self.assertIn('!strcmp(page, "overlay")', services)
         source = (PS5 / "launcher/services.py").read_text(encoding="utf-8")

@@ -3949,7 +3949,6 @@ static int news_frame(u64 nb, int *toggle)
  * connectivity polling counts. The service never signs anyone in here, and never opens the system browser. */
 static ULONGLONG game_confirm;
 int gfx_present_again(void);
-int ps5_gameplay_input(void);   /* (hle_fight_test.c) a fight is on */
 void ps5_online_request(void)
 {
     if (ps5_authenticated() || menu_blocks_input() || osk_state) return;
@@ -4038,8 +4037,9 @@ int menu_frame(int *overlay, int f3)
             sel[page] = top[page] = 0;
         }
     }
-    /* (the touchpad alone, pressed with no chord before it and not in a fight: the online overlay, over the game) */
-    else if ((guide & 8) && !(guide_held & 14) && focused && !open_ && !osk_state && !news_open_ && !ps5_gameplay_input())
+    /* (the touchpad alone, pressed with no chord before it and not in a fight: the online overlay, over the game. A fight is
+     * its ready-go flag: the FighterManager behind ps5_gameplay_input stays once the game has made it, menus included) */
+    else if ((guide & 8) && !(guide_held & 14) && focused && !open_ && !osk_state && !news_open_ && !game_fight_on())
         ps5_service_open("overlay", 0);
 #endif
     guide_held = guide;
