@@ -34,7 +34,7 @@ cat > "$S/Containerfile" <<'EOF'
 FROM docker.io/library/ubuntu:22.04
 RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
         python3 libpython3.10 python3-tk python3-pip binutils fonts-noto-core ca-certificates curl squashfs-tools \
-    && pip install -q pyinstaller==6.22.3 pycryptodomex==3.24.2 zstandard==0.26.0
+    && pip install -q pyinstaller==6.22.3 pycryptodomex==3.24.2 zstandard==0.25.0
 ARG NAME RUNTIME RUNTIME_SHA
 COPY . /src/
 RUN cd /src && python3 -m PyInstaller --noconfirm --log-level WARN --onedir --name SmashMP-PS5 \
