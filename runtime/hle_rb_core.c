@@ -7611,6 +7611,9 @@ static int online_setup_try(u64 st) {
             online_say(RBL_MATCH_WAITS); online_listen();
             rbl_relay_mods(seen[at], mod_play_own());
             if ((online_up.why = rbm_refused(online_up.p, peers, own, key)) != 0) break;
+            /* (a game with no rollback - one with it off, a PS5's - says so once a second, hle_rb_watch.c off_thread: the game's
+             * own netcode at once, not ONLINE_WAIT_MS of a frozen screen) */
+            if (!held && rbw_off_said(seen[at], 3000)) { online_up.why = RBM_OTHER; break; }
             int now_sure = 0, k = rbm_pick(online_up.p, peers, own, key, &now_sure);
             if (!sure && (now_sure || (held && !others && said_at - t0 >= RBM_HOLD_MS))) {
                 if (k != at) {
