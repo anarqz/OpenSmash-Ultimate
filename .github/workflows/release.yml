@@ -41,8 +41,11 @@ jobs:
       - id: v
         run: |
           tag="${{ inputs.tag || github.ref_name }}"
+          python3 tools/release/make_release.py sources "$tag"   # (tools/release_version.txt names this version, or nothing is built)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$(python3 tools/release/make_release.py version "$tag")" >> "$GITHUB_OUTPUT"
+      - name: The shader library for Windows is out   # (its own release, glslang-release.yml: started by hand before the tag)
+        run: python3 tools/glslang_lib.py --published
       - name: No game data in the history
         run: python3 .github/scripts/check_no_game_data.py
       - name: Release tools' own tests
@@ -71,7 +74,7 @@ jobs:
           gb=(); [ -f tools/release/game_build.txt ] && gb=(--game-build "$(head -1 tools/release/game_build.txt | tr -d '\r ')")
           python3 tools/release/make_release.py manifest dist --version "${{ needs.check.outputs.version }}" \
             --commit "$(git rev-parse HEAD)" --channel "$channel" "${lobby[@]}" \
-            --min-client-level "${{ vars.OPENSMASH_MIN_CLIENT_LEVEL || 2 }}" "${gb[@]}"
+            --min-client-level "${{ vars.OPENSMASH_MIN_CLIENT_LEVEL || 3 }}" "${gb[@]}"
           echo "channel=$channel" >> "$GITHUB_ENV"
 
       - name: Draft release

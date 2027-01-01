@@ -130,6 +130,9 @@ game_folder() {
 pick_game() {
     local cfg path
     game_folder
+    # (tools/mac/build_mac.py UNFINISHED: what is in the program's place may not be the game)
+    [ ! -e "$tree/build-mac/ssbu.unfinished" ] ||
+        fail "The game's last build was stopped before its end: double-click Install OpenSmash.command (in $root) to finish it."
     cfg="$tree/dump/modules/romfs.cfg"
     [ -f "$cfg" ] || fail "The game is not set up yet ($cfg is missing): double-click Install OpenSmash.command."
     while IFS= read -r path || [ -n "$path" ]; do
@@ -176,8 +179,12 @@ go_online() {
     if [ -n "$SSBU_NET_RELAY" ]; then
         if [ ! -f "$name_file" ]; then
             pick="Player$((RANDOM % 9000 + 1000))"
-            say "Online, other players see your name (it is kept in $name_file)."
-            name=$(ask "Your online name" "$pick") || exit 0
+            if [ "$gui" = 1 ]; then   # (never a question: signed in, the account's name is used)
+                name=$pick
+            else
+                say "Online, other players see your name (it is kept in $name_file)."
+                name=$(ask "Your online name" "$pick") || exit 0
+            fi
             printf '%s\n' "$name" > "$name_file"
         fi
         while IFS= read -r name || [ -n "$name" ]; do
@@ -187,6 +194,7 @@ go_online() {
                 break
             fi
         done < "$name_file"
+        [ -n "$account_name" ] && SSBU_NET_NAME=$account_name
     fi
     # "off" in online_direct.txt: all of a room's traffic through the lobby (no direct connections, so
     # the players in your rooms don't learn your internet address)
@@ -225,32 +233,14 @@ ticket_expiry() {
     esac
 }
 
-# (v0.5.0) The official lobbies let in only a signed-in account's game. Play in the OpenSmash launcher names the
-# ticket file itself (SSBU_ONLINE_TICKET_FILE); started without it (the Play SSBU app, Play SSBU.command, the web
-# launcher), the game gets the file the launcher keeps (build/cache/online_pass.txt) - asked of the launcher first,
-# with no window, when it is missing or has less than 10 minutes left (OpenSmash.Avalonia.app --online-pass: the
-# session signed in there). The game reads the file again at each join, so a launcher signed in later still helps.
+# (v0.5.0) The online lobbies let in only a signed-in account's game. Infinity Launcher names the ticket file itself
+# (SSBU_ONLINE_TICKET_FILE); started without it, the game reads the last ticket written here, if one is left.
 online_ticket() {
     local pass="$root/build/cache/online_pass.txt"
-    local helper="$root/OpenSmash.Avalonia.app/Contents/MacOS/OpenSmash.Avalonia"
-    local said="$root/build/cache/online_pass.say" pid waited=0
     [ -z "${SSBU_ONLINE_TICKET_FILE:-}" ] || return 0
     [ -n "${SSBU_NET_RELAY:-}" ] || return 0
-    if [ "$(ticket_expiry "$pass")" -le $(($(date +%s) + 600)) ] && [ -x "$helper" ]; then
-        mkdir -p "$root/build/cache"
-        "$helper" --online-pass --project "$root" > "$said" 2>&1 < /dev/null &
-        pid=$!
-        while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 75 ]; do   # (at most 15 s)
-            sleep 0.2
-            waited=$((waited + 1))
-        done
-        kill "$pid" 2>/dev/null
-        wait "$pid" 2>/dev/null
-        [ -s "$said" ] && say "$(tail -n 1 "$said")"
-        rm -f "$said"
-    fi
     if [ "$(ticket_expiry "$pass")" -le "$(date +%s)" ]; then
-        say "No online pass: sign in in the OpenSmash launcher (OpenSmash.Avalonia.app in this folder) to play on the official lobbies."
+        say "No online pass: start the game from Infinity Launcher, signed in, to play on the online lobbies."
     fi
     export SSBU_ONLINE_TICKET_FILE="$pass"
 }
@@ -277,7 +267,7 @@ launch() {
             SSBU_*) args+=(--env "$name=${!name}") ;;
         esac
     done
-    open "${args[@]}" -a "$app" --args "$tree/dump/modules" --status 30 2> "$opened" &
+    open "${args[@]}" -a "$app" --args "$tree/dump/modules" --status 30 "$@" 2> "$opened" &
     opener=$!
     trap 'kill $tailer $opener 2>/dev/null; exit 130' INT TERM HUP
 }
@@ -318,11 +308,13 @@ follow() {
 }
 
 mode_play() {
+    account_name=
+    [ "$gui" = 1 ] && account_name=$SSBU_NET_NAME   # (the OpenSmash launcher's, signed in: MainWindow.Account.cs WithAccountName)
     clear_net SSBU_NET_ROOM SSBU_NET_NAME
     pick_game
     go_online
     online_ticket
-    launch
+    launch --online   # (the game reads those files itself too, so the settings menu's changes count when it starts again, as on Linux)
     say "Starting the game..."
     follow
 }

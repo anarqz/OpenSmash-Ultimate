@@ -22,10 +22,11 @@ class Out(io.StringIO):
 
 class ProgressTests(unittest.TestCase):
     def test_marker_says_when_spirv_was_made(self):
-        # (OpenSmash.Launcher's ShadersDone asks for Prepare Shaders again when Vulkan may draw and "\nspirv " is missing)
         self.assertEqual(S.marker_text(10, None), 'version 10\n')
         self.assertIn('\nspirv g1001.01100600\n', S.marker_text(10, 'g1001.01100600'))
-
+        names = dict(S.state_parts(ROOT, cards=[('1002:73bf', '1')])['files'][0])
+        self.assertIn('SHADER_CACHE_SPV_VERSION', names)
+        self.assertIn('SHADER_CACHE_DXBC_VERSION', names)
 
     def test_a_marker_for_other_spirv_names_is_removed(self):
         # (#330 changed g1001 to g1002; the launcher's "\nspirv " check let the stale cache count as prepared)
@@ -53,11 +54,10 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(S.cache_version(), 10)
         self.assertEqual(S.dxbc_version(), 1002)
         spv = S.SPV_VERSION.search(header)
-        self.assertEqual(S.cache_version() * 100 + int(spv.group(1)), 1002)
+        self.assertEqual(S.cache_version() * 100 + int(spv.group(1)), 1003)
         self.assertEqual(S.marker_text(10, None, 1002), 'version 10\ndxbc v1002\n')
         self.assertEqual(S.marker_text(10, 'g1002.01100600', 1002),
                          'version 10\ndxbc v1002\nspirv g1002.01100600\n')
-
 
     def test_parse(self):
         self.assertEqual(S.parse_progress('progress 16 11601\n'), (16, 11601))
@@ -91,6 +91,19 @@ class ProgressTests(unittest.TestCase):
         show([(0, 65000)], now=0, work=(0.0, 480 * 60_000.0))
         show([(650, 65000)], now=300, work=(120 * 60_000.0, 480 * 60_000.0))
         self.assertTrue(show.out.getvalue().splitlines()[-1].endswith('25%  650 of 65,000 shaders, about 15 min left'))
+
+    def test_no_time_left_from_the_first_few(self):
+        """(one shader after half a minute: "about 612 h left")"""
+        def said(done, now, work=None):
+            show = S.Progress(Out(tty=False), window=None)
+            show([(5, 65000)], now=0, work=work and (0.0, work[1]))
+            show([(done, 65000)], now=now, work=work)
+            return show.out.getvalue().splitlines()[-1]
+        self.assertTrue(said(6, 34).endswith('6 of 65,000 shaders, estimating the time left'))
+        self.assertTrue(said(104, 34).endswith('estimating the time left'))
+        self.assertTrue(said(1000, 5).endswith('estimating the time left'))
+        self.assertTrue(said(105, 34).endswith('about 6 h 08 min left'))
+        self.assertTrue(said(9, 60, (2.0, 100.0)).endswith('about 49 min left'))   # (four, but the longest: they are work enough)
 
     def test_log_lines_every_percent(self):
         out = Out(tty=False)
@@ -156,7 +169,7 @@ class ProgressTests(unittest.TestCase):
         lines = out.getvalue().splitlines()
         self.assertEqual(lines[0], '[------------------------------]   0%  0 of 65,189 shaders')
         self.assertEqual(len(lines), 1 + 60 // int(S.Progress.LOG_EVERY))
-        self.assertTrue(lines[1].endswith('0%  5 of 65,189 shaders'), lines[1])
+        self.assertTrue(lines[1].endswith('0%  5 of 65,189 shaders, estimating the time left'), lines[1])
         self.assertIn('60 of 65,189 shaders', lines[-1])
         show([(60, of)], now=200, work=(60_000.0, work_of))   # (nothing done meanwhile: no line)
         self.assertEqual(len(out.getvalue().splitlines()), len(lines))
