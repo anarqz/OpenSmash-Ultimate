@@ -12,7 +12,9 @@
 #include <stdio.h>
 #include <string.h>
 #ifndef __APPLE__
+#ifndef __PROSPERO__   /* (no fxc there either: glslang alone) */
 #include <d3dcompiler.h>
+#endif
 #endif
 
 #include "gpu_shader.h"
@@ -92,7 +94,7 @@ static inline void shader_cache_file_msl(char *out, size_t n, const char *dir, i
              (unsigned long long)table_hash);
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__PROSPERO__)
 #include <sys/stat.h>
 #include <sys/time.h>
 

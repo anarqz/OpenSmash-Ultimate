@@ -203,10 +203,11 @@ def identity(m, prefer, p):
     taken = set()
     bases = os.path.join(p.nro, "bases.txt")
     if os.path.isfile(bases):
-        for line in open(bases, encoding="utf-8"):
-            row = line.split()
-            if len(row) == 4 and row[3] != m.build_id:
-                taken.add(row[0])
+        with open(bases, encoding="utf-8") as existing:
+            for line in existing:
+                row = line.split()
+                if len(row) == 4 and row[3] != m.build_id:
+                    taken.add(row[0])
     # (the copy's name slot holds no more than the template's name: cut before choosing, so two long
     # names stay two names; with_module_name would otherwise cut them back to the same one)
     limit = max(1, len(m.module_name().encode("ascii", "ignore")))
@@ -1854,15 +1855,17 @@ NOT_BUILT = ("tools/modmanager/", "tools/weblauncher/", "tools/app_window.py", "
              "tools/release_version.txt")   # (0.6.5: read by the launchers and installers alone; every release changes it)
 # (0.6.2) Another system's build files are not part of this one's program: 0.6.1 changed tools/linux/ only (and runtime
 # sources under #ifdef __linux__), and every Windows game was rebuilt for it. runtime/*.c stay: they build everywhere.
+# (the PS5 player's own: tools/ps5/link_boot.py builds them for the console alone)
+PS5_FILES = ("tools/ps5/", "runtime/ps5/")
 OTHER_SYSTEMS = {"windows": ("tools/linux/", "tools/mac/", "runtime/linux/", "runtime/macos/",
-                             "tools/localization.py"),   # (only the table it makes; the others make their font with it)
-                 "macos": ("tools/linux/",),
-                 "linux": ("tools/mac/", "runtime/macos/")}
+                             "tools/localization.py", *PS5_FILES),   # (only the table it makes; the others make their font with it)
+                 "macos": ("tools/linux/", *PS5_FILES),
+                 "linux": ("tools/mac/", "runtime/macos/", *PS5_FILES)}
 # Tools that do decide what the program is, and whose bytes named here (SHA-256, lines ending in \n) decide it as the release's before
 # did: an update to them is no reason to build the game again. Any later edit is one, until it is looked at and named here
 # (tests/test_same_program.py says when the list is behind). 0.6.5: how a step is begun again, the messages, what a check leaves.
-SAME_PROGRAM = {"tools/build_game.py": "6dc12caa93f888a4c479b004458c34f4f54de656d0d45169cb1c68a24434145b",
-                "tools/nca.py": "d73d8d2df35eea5ce3efa3f6727ef6ef84b904428633bf009b7bfba56d2dc1fc",   # (a damaged file's tables end in a message: a whole one is read as before)
+SAME_PROGRAM = {"tools/build_game.py": "86acc297ba08f5941abecef3c009f829322f51b724c345b05302cd17a7cee872",
+                "tools/nca.py": "410b18ca83adb032ed5356e76b6f671287c72dbafa812b2211fa648122e14f0f",   # (a damaged file's tables end in a message: a whole one is read as before; the PS5's console AES)
                 "tools/plugin_eh.py": "50bb4753e62834f9e70ce7a7fd5cd6ab3a929a57eecc7348530c466b6de4f269",   # (a plugin that stopped the build: modcache.py SAME_C)
                 "tools/modcache.py": "0c5655b16c9ce0687161073688a12bd40b4b016c8054c4cb072de8c9eaadf064",
                 "tools/linux/install_linux.py": "2e023a52998063577c9b87c83339b4923191e043ec5dfd396b4a3c80f0fbcfd9"}

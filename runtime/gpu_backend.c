@@ -16,10 +16,15 @@
 #include <stdlib.h>
 
 #include "display.h"
+#ifdef __PROSPERO__
+#include "gpu_backend.h"   /* (no Direct3D 11 there) */
+#else
 #include "gpu_d3d11.h"
+#endif
 #include "gpu_renderer.h"
 #include "gpu_vk.h"
 
+#ifndef __PROSPERO__
 static const GfxBackend D3D11 = {
     .clear = d3d11_clear,
     .draw = d3d11_draw,
@@ -43,12 +48,19 @@ static const GfxBackend D3D11 = {
     .report_compiles = d3d11_report_compiles,
     .display_output = d3d11_display_output,
 };
+#endif
 
 /* ---- the choice ------------------------------------------------------------------------------ */
 static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 
 static BOOL CALLBACK choose(PINIT_ONCE o, PVOID p, PVOID *c) {
     (void)o; (void)p; (void)c;
+#ifdef __PROSPERO__
+    char why[600] = {0};
+    const GfxBackend *b = vk_backend_start(why, sizeof why, 0);
+    if (!b) rt_fatal("Could not start the PS5 Vulkan renderer: %s", why);
+    gfx_renderer_chosen(RENDERER_VULKAN, NULL);
+#else
     const GfxBackend *b = &D3D11;
     int asked = display_renderer();
 #ifndef __APPLE__
@@ -95,6 +107,7 @@ static BOOL CALLBACK choose(PINIT_ONCE o, PVOID p, PVOID *c) {
             ExitProcess(0);
         }
     }
+#endif
 #endif
     /* (pointer by pointer: each is one aligned store, so a thread reading the table meanwhile sees
      * a starter, which waits for the choice, or the chosen back end's function) */
@@ -160,12 +173,18 @@ void *gfx_display_output(void) { return gfx_backend.display_output(); }
  * the keyboard fell back to the Windows text box). 1, or 0 before any frame. */
 int gfx_present_again(void) {
     if (gfx_backend.present == start_present) return 0;   /* (no back end chosen: nothing shown yet) */
+#ifndef __PROSPERO__
     if (gfx_backend.present == d3d11_present) return d3d11_present_again();
+#endif
     return vk_present_again();
 }
 /* (hle_fight_test.c, as a match is set up and at its fight's first frame) the Vulkan warm start's groups: the match's
  * pipelines first, and waited for before the fight (gpu_vk.c). Nothing with Direct3D 11, whose prewarm has no groups. */
+#ifdef __PROSPERO__
+static int vk_drawing(void) { return gfx_backend.present != start_present; }   /* (Vulkan alone there) */
+#else
 static int vk_drawing(void) { return gfx_backend.present != start_present && gfx_backend.present != d3d11_present; }
+#endif
 void gfx_match_want(unsigned long long key, int first) { if (vk_drawing()) vk_match_want(key, first); }
 void gfx_match_wait(void) { if (vk_drawing()) vk_match_wait(); }
 void gfx_match_setup(void) { if (vk_drawing()) vk_match_setup(); }   /* (hle_rb_core.c, before the games agree on a match) */

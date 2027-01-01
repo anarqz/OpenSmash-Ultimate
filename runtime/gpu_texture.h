@@ -38,3 +38,7 @@ u64 texture_layer_size(const TextureDesc *d);
 void texture_read(const TextureDesc *d, u64 guest, u32 layer, u32 level, u8 *out);
 u64 texture_3d_size(const TextureDesc *d);                /* level 0 of a 3D texture, every slice */
 void texture_read_3d(const TextureDesc *d, u64 guest, u8 *out);   /* level 0, slice after slice */
+#ifdef __PROSPERO__   /* (the same, from a copy of the guest's bytes) */
+void texture_read_bytes(const TextureDesc *d, const u8 *src, u32 layer, u32 level, u8 *out);
+void texture_read_3d_bytes(const TextureDesc *d, const u8 *src, u8 *out);
+#endif

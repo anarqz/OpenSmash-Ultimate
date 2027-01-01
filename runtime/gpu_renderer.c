@@ -29,12 +29,16 @@ void gfx_renderer_chosen(int renderer, const char *why) {
     tried = 1;
     snprintf(failed, sizeof failed, "%s", why ? why : "");
     if (renderer == RENDERER_VULKAN)
+#ifdef __PROSPERO__
+        fputs("[gfx] PS5 Vulkan renderer started\n", stderr);
+#else
         fprintf(stderr, "[gfx] renderer = %s: the Vulkan back end draws (docs/TECHNICAL.md, \"A second back end: Vulkan\")\n",
                 display_renderer() == RENDERER_VULKAN ? "vulkan" :
 #ifdef _WIN32
                 "auto (an AMD, NVIDIA or Intel card)");
 #else
                 "auto");
+#endif
 #endif
 }
 

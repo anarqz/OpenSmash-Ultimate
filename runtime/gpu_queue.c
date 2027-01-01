@@ -20,6 +20,9 @@
 
 #include "gpu.h"
 #include "input_seq.h"
+#ifdef __PROSPERO__
+#include "ps5/frame_profile.h"
+#endif
 
 #define JOBS 4096        /* submissions queued at most (the submitter waits beyond) */
 #define INLINE 16        /* GPFIFO entries kept in the job itself; more are allocated */
@@ -167,6 +170,9 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
             interp_probe_job_done(number);
             void motion_job_done(u64 jobs_done);   /* (gpu_motion.c: the pictures whose submissions have all run) */
             motion_job_done(number); }
+#ifdef __PROSPERO__
+        ps5_command_begin();
+#endif
         u64 q0 = rt_now_ns();
         gpu_job_hidden = j->hide;
         gpu_job_now = j->now; gpu_job_now.draws = gpu_stat_draws;
@@ -178,7 +184,13 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         if (gpu_apart_on) gpu_apart_end();
 #endif
         rbw_publish();   /* (before `done` passes it: a save that waited for this submission finds its writes) */
+#ifdef __PROSPERO__
+        u64 elapsed = rt_now_ns() - q0;
+        gpu_q_busy_ms[j->fast] += (double)elapsed / 1e6; gpu_q_jobs[j->fast]++;
+        ps5_frame_profile_sample(PS5_COMMAND_THREAD, elapsed);
+#else
         gpu_q_busy_ms[j->fast] += (double)(rt_now_ns() - q0) / 1e6; gpu_q_jobs[j->fast]++;
+#endif
         AcquireSRWLockExclusive(&lock);
         u32 id = j->syncpoint;
         if (id < SYNCPT_MAX) gpu_syncpt_advance(&gpu_syncpt_min[id], j->fence);
@@ -263,6 +275,18 @@ void gpu_queue_wait(u64 mark) {
 
 void gpu_queue_drain(void) { gpu_queue_wait(gpu_queue_mark()); }
 
+#ifdef __PROSPERO__
+/* The display thread owns the deadline. Wake on any progress and let it
+ * recheck the slot, including after a spurious wake or a changed mark. */
+void gpu_queue_wait_progress(u64 mark, u32 milliseconds) {
+    if (enabled != 1 || !mark || !milliseconds) return;
+    AcquireSRWLockExclusive(&lock);
+    if ((i64)(mark - done) > 0)
+        SleepConditionVariableSRW(&progress, &lock, milliseconds, 0);
+    ReleaseSRWLockExclusive(&lock);
+}
+#endif
+
 /* SSBU_SEQ's draw count (input_seq.h): the draw calls run once the first `mark` submissions had
  * run. Without the GPU thread, those run so far: submissions run as they come, so the frames the
  * game has drawn since may be in it. */
@@ -272,10 +296,6 @@ u64 gpu_queue_draws(u64 mark) {
     u64 n = done >= mark && done - mark < JOBS ? drawn_by[(mark - 1) % JOBS] : gpu_stat_draws;
     ReleaseSRWLockShared(&lock);
     return n;
-}
-
-u32 gpu_syncpt_read(u32 id) {
-    return id < SYNCPT_MAX ? gpu_syncpt_load(&gpu_syncpt_min[id]) : 0;
 }
 
 int gpu_syncpt_wait(u32 id, u32 threshold, u32 timeout_ms) {

@@ -171,6 +171,10 @@ u32 rb_slot_phys(u32 id);
 /* A player is connected while a pad drives it, while it is the keyboard's, and (player 1) during
  * a scripted run. */
 static int pad_connected(u32 id) {
+#ifdef OPENSMASH_PS5_STARTUP
+    extern int boot_pad_connected(u32);
+    return boot_pad_connected(id);
+#else
     static int scripted = -1;
     if (scripted < 0) scripted = getenv("SSBU_INPUT") != NULL || input_seq_on();
     if (id >= PAD_SLOTS) return 0;
@@ -178,16 +182,21 @@ static int pad_connected(u32 id) {
     PadState p;
     u32 ph = rb_slot_phys(id);   /* (rollback: the game's slot reads this PC's slot ph; id itself with SSBU_RB unset) */
     return (!seq_player(ph) && pad_get(ph, &p)) || (int)ph == keyboard_slot() || (ph == NPAD_NO1 && scripted) || (ph == 1 && seq_player(ph)) || rb_slot_remote(id);
+#endif
 }
 
 /* The player's style: a GameCube controller while its pad plays as one, else a Pro Controller. */
 static u32 pad_style(u32 id) {
+#ifdef OPENSMASH_PS5_STARTUP
+    return pad_connected(id) ? STYLE_FULLKEY : 0;
+#else
     if (rb_slot_remote(id)) return rb_slot_remote_gc(id) ? STYLE_GC : STYLE_FULLKEY;   /* (as on the other PC) */
     if (!pad_connected(id)) return 0;
     if (bench_on() && !bench_pads()) return STYLE_FULLKEY;
     PadState p;
     u32 ph = rb_slot_phys(id);
     return !seq_player(ph) && pad_get(ph, &p) && p.gc ? STYLE_GC : STYLE_FULLKEY;
+#endif
 }
 int hid_slot_is_gc(u32 id) { return pad_style(id) == STYLE_GC; }   /* (hle_rb_core.c: this player's choice says so) */
 
@@ -268,7 +277,13 @@ static void npad_state(u64 out, u32 id, u32 style) {
             if (id == NPAD_NO1) buttons = bench_buttons(&lx, &ly);
         } else if (seq_player(ph)) { if (ph == NPAD_NO1) seq_player_poll(&buttons, &lx, &ly); else seq2_player_poll(&buttons, &lx, &ly); }
         else if (pad_get(ph, &p) && (pad_background() || gfx_window_focused())) {
+#ifdef __PROSPERO__
+            /* Only live local input, upstream of rb_pad. Replay, scripted and
+             * remote samples continue to use the original game layout. */
+            buttons = p.game_buttons;
+#else
             buttons = p.buttons;
+#endif
             lx = p.lx; ly = p.ly; rx = p.rx; ry = p.ry;
             lt = p.lt; rt = p.rt;
         }
@@ -502,7 +517,11 @@ static void npad_peek(u64 out, u32 id, u32 style, u32 size) {
         PadState p;
         u32 ph = rb_slot_phys(id);
         if (!seq_player(ph) && !(bench_on() && !bench_pads()) && pad_get(ph, &p) && (pad_background() || gfx_window_focused())) {
+#ifdef __PROSPERO__
+            buttons = p.game_buttons;
+#else
             buttons = p.buttons;
+#endif
             lx = p.lx; ly = p.ly; rx = p.rx; ry = p.ry;
             lt = p.lt; rt = p.rt;
         }

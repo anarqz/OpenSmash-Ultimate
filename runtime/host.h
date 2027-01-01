@@ -5,20 +5,8 @@
 #include "module.h"
 #include "rt_marks.h"
 
-/* ---- guest address space ---------------------------------------------------------
- * Everything the guest can see lives below 2^39, as on the console. */
-#define NATIVE_BASE  0x7300000000ull   /* guest addresses standing for native functions */
-#define HEAP_BASE    0x7400000000ull   /* svcSetHeapSize */
-#define HEAP_LIMIT   0x200000000ull
-#define ALIAS_BASE   0x6000000000ull   /* 64 GiB, as on the console: the game reserves 62 GiB of it */
-#define ALIAS_SIZE   0x1000000000ull
-#define STACK_BASE   0x7700000000ull   /* thread stacks mapped by svcMapMemory, and the main stack */
-#define STACK_SIZE   0x80000000ull
-#define KERNEL_BASE  0x7780000000ull   /* thread-local regions */
+#include "guest_address.h"   /* (the guest address space: shared with the PS5 launcher's checks) */
 #define KERNEL_THREADS 4000             /* guest threads a session can make: none's place is used again (kernel.c, hle_rb_state.c) */
-#define SHARED_BASE  0x7800000000ull   /* memory system services share with the game (fonts) */
-#define ASPACE_BASE  0x8000000ull
-#define ASPACE_SIZE  0x7FF8000000ull
 
 /* ---- native implementations of guest functions -------------------------------------
  * `HLE(name) { ... }` in any runtime source replaces the guest function exported under
@@ -40,7 +28,13 @@
 #define PW(T, addr) ((T *)rt_writing(addr, sizeof(T)))       /* the same to write one T (rt_marks.h) */
 #define G2W(addr, bytes) rt_writing(addr, bytes)             /* and to write so many bytes */
 #define G2V(addr) RT_HOST(addr)                              /* for calls about the memory itself (VirtualAlloc ...) */
+#ifdef __PROSPERO__   /* (ps5/guest_buffer.inc: guest reads that survive a page the game let go) */
+int rt_checked_guest_buffer(void *local, const void *guest, size_t size, int compare, uint64_t *fault);
+int rt_checked_texture_samples(uint64_t *hash, const void *const *words, size_t size, uint64_t *fault);
+#endif
+#ifndef H2G
 #define H2G(ptr) ((u64)(uintptr_t)(ptr) - RT_MEMBASE)        /* host pointer -> guest address */
+#endif
 #define RESULT(module, desc) ((u32)(module) | ((u32)(desc) << 9))
 typedef struct HleEntry { const char *name; GuestFn *fn; } HleEntry;
 extern const HleEntry hle_table[];

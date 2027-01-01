@@ -21,10 +21,17 @@
 #define GLSLANG_VERSION_MINOR 6
 #define GLSLANG_VERSION_PATCH 0
 #else
+#ifdef __PROSPERO__   /* (the PS5 player links this same translator statically, tools/ps5/link_boot.py: no DLL, nothing exported, pthreads for the one start) */
+#include <pthread.h>
+#define __declspec(x)
+#else
 #include <windows.h>
+#endif
 
 #include <glslang/Include/glslang_c_interface.h>
+#ifndef __PROSPERO__
 #include <glslang/build_info.h>
+#endif
 #include <glslang/Public/resource_limits_c.h>
 #endif
 
@@ -33,11 +40,18 @@
 #include "spirv_simplify.h"
 
 #ifndef SSBU_NO_GLSLANG
+#ifdef __PROSPERO__
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static int started;
+static void start(void) { started = glslang_initialize_process() != 0; }
+static int glslang_started(void) { return pthread_once(&once, start) == 0 && started; }
+#else
 static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK start(PINIT_ONCE o, PVOID arg, PVOID *ctx) {
     (void)o; (void)arg; (void)ctx;
     return glslang_initialize_process() != 0;
 }
+#endif
 #endif
 
 __declspec(dllexport) void ssbu_spirv_free(uint32_t *words) { free(words); }
@@ -59,7 +73,13 @@ static int legalize(void) {
     return v;
 }
 __declspec(dllexport) unsigned ssbu_glslang_version(void) {
+#ifdef __PROSPERO__   /* (the console SDK's glslang: its version asked of the library, no build_info.h) */
+    glslang_version_t v;
+    glslang_get_version(&v);
+    return (unsigned)SHIM_REVISION << 24 | (v.major & 0xFF) << 16 | (v.minor & 0xFF) << 8 | (v.patch & 0xFF);
+#else
     return (unsigned)SHIM_REVISION << 24 | (GLSLANG_VERSION_MAJOR & 0xFF) << 16 | (GLSLANG_VERSION_MINOR & 0xFF) << 8 | (GLSLANG_VERSION_PATCH & 0xFF);
+#endif
 }
 
 /* The driver's side of the module, whoever made it. */
@@ -129,7 +149,11 @@ __declspec(dllexport) int ssbu_hlsl_to_spirv_by(int by, int stage, const char *h
     if (log_size) snprintf(log, log_size, "this build has no glslang");
     return 0;
 #else
+#ifdef __PROSPERO__
+    if (!glslang_started()) {
+#else
     if (!InitOnceExecuteOnce(&once, start, NULL, NULL)) {
+#endif
         if (log_size) snprintf(log, log_size, "glslang could not start");
         return 0;
     }

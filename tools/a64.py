@@ -14,6 +14,14 @@ def sx(v, bits):
     return v - (1 << bits) if v & (1 << (bits - 1)) else v
 
 
+def reads_link_offset(load, extend, add):
+    """LDR Wn,[LR]; SXTW Xn,Wn; ADD Xd,Xn,LR uses a signed inline displacement."""
+    reg = load & 31
+    if reg >= 30 or load & ~31 != 0xb94003c0 or extend != (0x93407c00 | reg << 5 | reg):
+        return False
+    return (add & ~31) in (0x8b000000 | 30 << 16 | reg << 5, 0x8b000000 | reg << 16 | 30 << 5)
+
+
 def const(v, sf=1):
     return f"0x{v & M64:X}ull" if sf else f"0x{v & 0xFFFFFFFF:X}u"
 

@@ -5,7 +5,6 @@ Usage:
   nso.py info <nso>...
   nso.py elf  <nso> <out.elf>
 """
-import hashlib
 import os
 import struct
 import sys
@@ -83,15 +82,22 @@ def build_id(path):
     return raw[0x40:0x60].hex().rstrip("0").upper() or "0"
 
 
+def _sha256(data):
+    from hashlib import sha256   # (here, not at the top: the PS5 launcher has no hashlib, it gives Module its own digest)
+    return sha256(data).digest()
+
+
 class Module:
     """A decompressed NSO laid out at its link-time addresses (base 0)."""
 
-    def __init__(self, path, unpacked=None):
+    def __init__(self, path, unpacked=None, *, raw=None, digest=_sha256):
         """unpacked: a folder that may hold this module laid out already (tools/recomp.py image_file's
-        image-<build id>.img): taken in place of unpacking it here when its segments have the NSO's own hashes."""
+        image-<build id>.img): taken in place of unpacking it here when its segments have the NSO's own hashes.
+        raw, digest (the PS5 launcher): the file's bytes, read already, and the SHA-256 its segments are checked with."""
         self.path = path
-        with open(path, "rb") as f:
-            raw = f.read()
+        if raw is None:
+            with open(path, "rb") as f:
+                raw = f.read()
         if raw[0x10:0x14] == b"NRO0":
             self._load_nro(raw)
             return
@@ -106,7 +112,7 @@ class Module:
             csize = struct.unpack_from("<I", raw, 0x60 + i * 4)[0]
             blob = raw[foff:foff + csize]
             body = lz4_block(blob, size) if flags & (1 << i) else bytearray(blob)
-            if flags & (8 << i) and hashlib.sha256(body).digest() != raw[0xA0 + i * 0x20:0xC0 + i * 0x20]:
+            if flags & (8 << i) and digest(body) != raw[0xA0 + i * 0x20:0xC0 + i * 0x20]:
                 raise ValueError(f"{path}: {name} segment hash mismatch")
             segs.append((Segment(name, mem, size), body))
         self._head(raw, flags, [s for s, _ in segs])
@@ -135,7 +141,7 @@ class Module:
             return False
         view = memoryview(image)
         if len(image) != self.file_end or any(
-                hashlib.sha256(view[s.mem:s.end]).digest() != raw[0xA0 + i * 0x20:0xC0 + i * 0x20]
+                _sha256(view[s.mem:s.end]) != raw[0xA0 + i * 0x20:0xC0 + i * 0x20]
                 for i, s in enumerate((self.text, self.rodata, self.data))):
             return False
         view.release()

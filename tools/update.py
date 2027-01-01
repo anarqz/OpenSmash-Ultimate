@@ -1453,8 +1453,25 @@ def check_result(patch, cfg, report, apart=None):
 
 def apply(a):
     patch = open_patch(a.nsp, a.keys, a.inner)
+    pending = verified_pending(a.dump) if getattr(a, "require_verified", False) else None
     apply_exefs(patch, a.dump)
-    apply_romfs(patch, a.base, a.keys, a.dump, a.verify_later)
+    bad = apply_romfs(patch, a.base, a.keys, a.dump, getattr(a, "verify_later", False))
+    if pending is not None:
+        if bad:
+            raise SystemExit(f"{len(bad)} blocks of the updated game data failed verification. "
+                             f"See {pending.with_name('romfs.unverified.txt')}.")
+        pending.unlink()
+
+
+def verified_pending(dump):
+    """(apply --require-verified: build_game.py --prepare-ps5) The mark that the PS5's data is not verified yet
+    (tools/ps5/game_revision.py PENDING_VERIFICATION): made before the update is applied, taken away once every block is."""
+    from pathlib import Path
+    from ps5.game_revision import PENDING_VERIFICATION
+    pending = Path(dump) / "modules" / PENDING_VERIFICATION
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    pending.touch()
+    return pending
 
 
 def main():
@@ -1469,6 +1486,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="recover: only say which unconfirmed blocks would be found, "
                                                            "and where; change nothing")
     ap.add_argument("--verify-later", action="store_true", help="apply: leave the check of every block to `check`")
+    ap.add_argument("--require-verified", action="store_true", help="apply: fail if any output block cannot be verified")
     ap.add_argument("--apart", action="store_true", help="check: the blocks found elsewhere are written to "
                                                          "dump/modules/" + APART + ", the map is left alone (mend)")
     a = ap.parse_args()

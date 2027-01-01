@@ -1,0 +1,3 @@
+# The PS5 build: OpenSmash's own packages, and Pillow for its font atlases and Home artwork
+-r ../../requirements.txt
+Pillow>=9.1

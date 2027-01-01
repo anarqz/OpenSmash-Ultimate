@@ -33,7 +33,9 @@ static inline float rt_fmaf_v2(float a, float b, float c) {
  * C++ (see rt_eh_filter below); everything here keeps C linkage either way. */
 #ifdef __cplusplus
 #define _Alignas(n) alignas(n)
+#ifndef _Noreturn
 #define _Noreturn __attribute__((noreturn))
+#endif
 extern "C" {
 #endif
 
@@ -97,6 +99,10 @@ int rt_eh_filter(struct _EXCEPTION_POINTERS *e, u64 sp, u64 lp);
  * same test, the same result. */
 typedef struct RtEhSignal { u64 lp, sp; } RtEhSignal;
 int rt_eh_filter(const RtEhSignal *e, u64 sp, u64 lp);
+#ifdef __PROSPERO__
+int rt_ps5_call_landing(Cpu *c, GuestFn *fn, u64 sp, u64 lp);
+int rt_ps5_lookup_landing(Cpu *c, u64 address, u64 sp, u64 lp);
+#endif
 #ifdef __cplusplus
 #define __try try
 #define __except(filter) catch (const RtEhSignal &rt_e_) { if (!(filter)) throw; lp_ = 1; } if (0)
@@ -127,12 +133,14 @@ int rt_plugin_patches_on(void);
  * and Metal's reservations above), so there the guest lives 1 TiB up - the layout it sees is
  * the same everywhere. (Macros, which elsewhere add nothing: the files built at -O0 compile as
  * before.) */
+#ifndef RT_HOST
 #ifdef __APPLE__
 #define RT_MEMBASE 0x10000000000ull
 #define RT_HOST(a) ((void *)(uintptr_t)((u64)(a) + RT_MEMBASE))
 #else
 #define RT_MEMBASE 0ull
 #define RT_HOST(a) ((void *)(uintptr_t)(a))
+#endif
 #endif
 
 /* lda: a load-acquire (ldar, ldaxr). AArch64's never moves ahead of an earlier store-release
@@ -633,6 +641,28 @@ static inline u64 rt_sshl(i64 a, i8 sh, int esize) {
 }
 
 static inline void rt_tbl(Cpu *c, int rd, int rn, int len, int rm, int q, int tbx) {
+#if defined(SSU_BATTLE_MATH) && defined(__SSSE3__) && defined(__clang__)
+    /* PSHUFB wraps indexes 16..127. Mask them out for each table register
+     * before combining results. Read every input before writing rd, including
+     * overlapping TBL/TBX operands and tables that wrap at register 31. */
+    typedef u8 Bytes __attribute__((vector_size(16)));
+    typedef char Shuffle __attribute__((vector_size(16)));
+    Bytes index, result = {0};
+    memcpy(&index, &c->v[rm], 16);
+    if (tbx) {
+        memcpy(&result, &c->v[rd], 16);
+        result &= (Bytes)(index >= (u8)(16 * len));
+    }
+    for (int i = 0; i < len; i++) {
+        Shuffle src;
+        memcpy(&src, &c->v[(rn + i) & 31], 16);
+        Bytes offset = index - (u8)(16 * i);
+        Bytes mask = offset | (Bytes)(offset >= (u8)16);
+        result |= (Bytes)__builtin_ia32_pshufb128(src, (Shuffle)mask);
+    }
+    memcpy(&c->v[rd], &result, 16);
+    if (!q) c->v[rd].d[1] = 0;
+#else
     u8 table[64];
     for (int i = 0; i < len; i++) memcpy(table + 16 * i, &c->v[(rn + i) & 31], 16);
     V128 idx = c->v[rm], r = c->v[rd];
@@ -643,12 +673,30 @@ static inline void rt_tbl(Cpu *c, int rd, int rn, int len, int rm, int q, int tb
     }
     if (!q) r.d[1] = 0;
     c->v[rd] = r;
+#endif
 }
 
 /* ld1-ld4 / st1-st4 over whole registers: `selem` registers are interleaved per element,
  * `rpt` repeats that for consecutive registers. */
 static inline void rt_ldst_multi(Cpu *c, int load, int rt, int rpt, int selem, int ebytes, int q, u64 addr) {
     const u64 first = addr;   /* (64 bytes at most: one mark) */
+#if defined(SSU_BATTLE_MATH)
+    /* LD1/ST1 have no interleaving. Each register is a contiguous block. */
+    if (selem == 1) {
+        unsigned width = 8u << q;
+        for (int i = 0; i < rpt; i++, addr += width) {
+            V128 *v = &c->v[(rt + i) & 31];
+            if (load) {
+                memcpy(v, RT_HOST(addr), width);
+                if (!q) v->d[1] = 0;
+            } else {
+                memcpy(RT_HOST(addr), v, width);
+            }
+        }
+        if (!load) rt_mark(first);
+        return;
+    }
+#endif
     int elements = (8 << q) / ebytes;
     for (int r = 0; r < rpt; r++)
         for (int e = 0; e < elements; e++)

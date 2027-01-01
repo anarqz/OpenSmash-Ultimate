@@ -33,23 +33,31 @@ try:
     def zstd_decompress(data, size=None):
         return _decompress(data)
 except ImportError:                                                          # 3.10 to 3.13: the zstandard package
-    import zstandard
-    from zstandard import ZstdError
+    try:   # (the PS5 launcher's own module: its zstd there)
+        from _opensmash_io import zstd_decompress as _console_zstd, zstd_prefix
+        ZstdError = ValueError
 
-    def zstd_decompress(data, size=None):
-        """size: what the data is known to decompress to (at once, into one buffer: zstandard's decompressobj goes in
-        128 KB steps, many times slower on large data)."""
-        if size:
-            try:
-                return zstandard.ZstdDecompressor().decompress(data, max_output_size=size)
-            except ZstdError:   # (larger than the table says, or damaged: as without a size)
-                pass
-        return zstandard.ZstdDecompressor().decompressobj().decompress(data)
+        def zstd_decompress(data, size=None):
+            return _console_zstd(data)
+    except ImportError:
+        import zstandard
+        from zstandard import ZstdError
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        def zstd_decompress(data, size=None):
+            """size: what the data is known to decompress to (at once, into one buffer: zstandard's decompressobj goes in
+            128 KB steps, many times slower on large data)."""
+            if size:
+                try:
+                    return zstandard.ZstdDecompressor().decompress(data, max_output_size=size)
+                except ZstdError:   # (larger than the table says, or damaged: as without a size)
+                    pass
+            return zstandard.ZstdDecompressor().decompressobj().decompress(data)
+
+if "__file__" in globals():   # (the PS5 launcher's modules are frozen)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from nca import RomfsImage, romfs_entries  # noqa: E402
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(globals().get("__file__", "/app0/tools/arc.py"))))
 NRO_DIR = "prebuilt:/nro/release/"
 # Every module in 13.0.5's NRO_DIR (98): the fighters, plus common, item, element (shared by
 # Pyra/Mythra), koopag (Giga Bowser), ptrainer, and the Mii enemies of Spirits/Classic.
@@ -112,6 +120,8 @@ def form_text(form, layout):
 
 def zstd_head(data, size):
     """At least the first `size` bytes `data` decompresses to, of a zstd frame given in part."""
+    if "zstd_prefix" in globals():   # (the PS5 launcher's)
+        return zstd_prefix(data, size)
     try:
         from compression.zstd import ZstdDecompressor   # Python 3.14
         return ZstdDecompressor().decompress(data, max_length=size)
@@ -270,7 +280,10 @@ class Arc:
     def locate(self, path):
         """(offset in data.arc, stored size, size, compressed) of a file (its path, or its path's hash40),
         or None if absent."""
-        h = path if isinstance(path, int) else hash40(path)
+        return self.locate_hash(path if isinstance(path, int) else hash40(path))
+
+    def locate_hash(self, h):
+        """locate, by the path's hash40 (as tools/arc_index.py's ArcIndex, which the PS5 launcher reads with)."""
         start, count = struct.unpack_from("<2I", self.t, self.bucket_table + (h % self.buckets) * 8)
         lo, hi = start, start + count
         while lo < hi:

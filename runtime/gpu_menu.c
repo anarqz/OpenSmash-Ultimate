@@ -43,6 +43,16 @@
 #include "padusb.h"
 #include "settings.h"
 #include "sim_version.h"
+#ifdef __PROSPERO__
+#include "ps5/roster.h"
+#include "ps5/services.h"
+#include "ps5/settings_view.h"
+#include "ps5/prompt_controls.h"
+#define SELECT_TO "Select to "
+#define SELECT_HINT "Select for "
+static int saved_cross = -1;
+static int menu_cross_saved(void) { return saved_cross < 0 ? ps5_cross_select() : saved_cross; }
+#endif
 
 int gfx_window_focused(void);
 void gfx_closing(void); /* (gpu_d3d11.c) the game is about to end */
@@ -59,8 +69,13 @@ int gfx_adapter_names(char names[][64], int max); /* (gpu_d3d11.c) the graphics 
 static volatile int open_, releasing;
 static volatile int news_open_;   /* the news window (below) */
 static volatile int wait_on;      /* the wait for the shaders before the first picture (menu_shader_wait) */
+#ifdef __PROSPERO__   /* (the PS5's own dialogs take the pad too: runtime/ps5/services.c) */
+int menu_is_open(void) { return open_ || news_open_ || wait_on || ps5_service_active(); }
+int menu_blocks_input(void) { return menu_is_open() || releasing; }
+#else
 int menu_is_open(void) { return open_ || news_open_ || wait_on; }   /* (the window's keys and pointer come here: the news window's too) */
 int menu_blocks_input(void) { return open_ || news_open_ || wait_on || releasing; }
+#endif
 
 /* ---- messages ------------------------------------------------------------------------- */
 static SRWLOCK toast_lock = SRWLOCK_INIT;
@@ -231,7 +246,11 @@ static void private_play_notices(void)
 int menu_visible(void)
 {
     private_play_notices();
+#ifdef __PROSPERO__
+    return menu_is_open() || (toast_until && (toast_until == 1 || GetTickCount64() < toast_until)); }
+#else
     return open_ || news_open_ || wait_on || (toast_until && (toast_until == 1 || GetTickCount64() < toast_until)); }
+#endif
 
 /* ---- keys from the window's thread ---------------------------------------------------- */
 static volatile LONG q[64], q_head, q_tail;
@@ -290,13 +309,18 @@ enum
 /* ---- the rows of a page ------------------------------------------------------------------ */
 enum
 {
+#ifndef __PROSPERO__
     P_DISPLAY,
+#endif
     P_PADS,
     P_ONLINE,
     P_GAME,
     P_LOBBY,
     P_MODS,
     P_EXP,
+#ifdef __PROSPERO__
+    P_DEBUG,
+#endif
     P_REMAP,
     P_KEYS,
     P_STICKS,
@@ -311,7 +335,11 @@ enum
 #define SUB_PAGE(p) ((p) == P_REMAP || (p) == P_KEYS || (p) == P_STICKS || (p) == P_RUMBLE || (p) == P_INPUTS || (p) == P_CUSTOM || (p) == P_ASSIGN || (p) == P_CTRLS) /* (a page of the Controllers page's) */
 /* Where B / Backspace and the Back rows go from a page of the Controllers page's: Buttons, Sticks and Rumble are inside Customize controller. */
 #define PARENT_PAGE(p) ((p) == P_REMAP || (p) == P_STICKS || (p) == P_RUMBLE || (p) == P_INPUTS ? P_CUSTOM : (p) == P_CUSTOM ? P_CTRLS : P_PADS)
+#ifdef __PROSPERO__   /* (no Display page there; a Debug page) */
+static const char *const PAGE_NAMES[PAGES] = {"Controllers", "Online", "Game", "Lobby", "Mods", "Experimental", "Debug"};
+#else
 static const char *const PAGE_NAMES[PAGES] = {"Display", "Controllers", "Online", "Game", "Lobby", "Mods", "Experimental"};
+#endif
 enum { K_INFO, K_CHOICE, K_ACTION, K_TEXT };
 enum { W_NONE, W_NOW, W_RESTART };
 enum {
@@ -332,6 +360,10 @@ enum {
     /* (after the ranges above) */
     R_ASSIGN, R_ASSIGN_BACK, R_ASSIGN_WAIT, R_REMAP_RESET, R_STICKS_RESET, R_RUMBLE_RESET, R_CTRLS, R_CTRLS_BACK,
     R_PICK_PLAY, R_PICK_CYCLE, /* (menu_picks_run's page) */
+#ifdef __PROSPERO__
+    R_UNLOCK_BASE, R_PS5_BROWSE, R_PS5_LIBRARY, R_PS5_ACCOUNT, R_PS5_MOD_TOOLS,
+    R_PS5_MOD_APPLY, R_PS5_MOD_DISCARD, R_PS5_CROSS_SELECT, R_PS5_NETWORK,
+#endif
     R_ROOM_FIRST = 600,   /* + the room's place on the page of rooms shown (ROOM_PAGE at most); the plain ids before R_REMAP_FIRST (100) stay under it */
     R_PICK_FIRST = 700    /* + the switch's place on menu_picks_run's page (MENU_PICKS at most) */
 };
@@ -360,6 +392,12 @@ static int show_advanced;
 
 static Row *add(int id, int kind, int when, const char *label, const char *help)
 {
+#ifdef __PROSPERO__
+    if (id == R_RESTART) {
+        label = "How to apply changes";
+        help = "Close the game and reopen it from PS5 Home. Finish your match first.";
+    }
+#endif
     Row *r = &rows[nrows < MENU_ROWS - 1 ? nrows++ : MENU_ROWS - 1];
     memset(r, 0, sizeof *r);
     r->id = id;
@@ -590,7 +628,11 @@ static void changed(int when)
     if (when == W_RESTART && !restart_pending)
     {
         restart_pending = 1;
+#ifdef __PROSPERO__
+        menu_toast("Saved. Close and reopen SSU from PS5 Home to apply.");
+#else
         menu_toast("Saved: takes effect when the game starts again (Game > Restart)");
+#endif
     }
 }
 
@@ -843,24 +885,45 @@ static void match_rows(void)
         break;
     case NET_MATCH_TIMEOUT:
         snprintf(r->value, sizeof r->value, "no opponent found in time");
+#ifdef __PROSPERO__
+        help_set(r, "Nobody of your game, OpenSmash, mods and lobby code searched in time. " SELECT_TO "search again.");
+#else
         help_set(r, "Nobody of your game, OpenSmash, mods and lobby code searched in time. A: search again.");
+#endif
         break;
     case NET_MATCH_LEFT:
         snprintf(r->value, sizeof r->value, "%.32s cancelled or left", other);
+#ifdef __PROSPERO__
+        help_set(r, "%s cancelled or left the match. " SELECT_TO "search again.", other);
+#else
         help_set(r, "%s cancelled or left the match. A: search again.", other);
+#endif
         break;
     case NET_MATCH_TOGETHER:
         snprintf(r->value, sizeof r->value, "in one room with %.32s", other);
+#ifdef __PROSPERO__
+        help_set(r, "You and %s are in one room: the match is made. " SELECT_TO "search again.", other);
+#else
         help_set(r, "You and %s are in one room: the match is made. A: search again.", other);
+#endif
         break;
     case NET_MATCH_EXPIRED:
         snprintf(r->value, sizeof r->value, "expired: not in one room in time");
+#ifdef __PROSPERO__
+        help_set(r, "You and %s weren't in one room in time. " SELECT_TO "search again.", other);
+#else
         help_set(r, "You and %s weren't in one room in time. A: search again.", other);
+#endif
         break;
     default:
         snprintf(r->value, sizeof r->value, "not searching");
+#ifdef __PROSPERO__
+        help_set(r, "Pairs you with another player of your game, OpenSmash and mods, with your lobby code, and says who hosts. " SELECT_TO
+                    "search. You can close this menu meanwhile: a message says when a match is found.");
+#else
         help_set(r, "Pairs you with another player of your game, OpenSmash and mods, with your lobby code, and says who hosts. A: "
                     "search. You can close this menu meanwhile: a message says when a match is found.");
+#endif
     }
     if (m->state == NET_MATCH_ASKING || m->state == NET_MATCH_SEARCHING || m->state == NET_MATCH_MATCHED)
     {
@@ -873,6 +936,49 @@ static void match_rows(void)
 }
 
 /* ---- the Mods page: every mod's switch (mods/mods.json, mod_switch.h) -------------------- */
+#ifdef __PROSPERO__
+static void mods_rows(int fresh)
+{
+    (void)fresh;
+    Ps5ModList list;
+    ps5_read_mods(&list);
+    Row *r;
+    if (list.pending) {
+        r = add(R_PS5_MOD_APPLY, K_ACTION, W_NOW, "Apply changes",
+                "Save all switches together. Leaving Mods also saves them. Switch a mod back to undo an edit.");
+        snprintf(r->value, sizeof r->value, "%d pending", list.pending);
+    } else {
+        r = add(R_MODS_STATE, K_INFO, W_NONE, "Mods", "Online players need matching mods. Check Lobby > Rooms for differences.");
+        snprintf(r->value, sizeof r->value, "%d installed, %d on, %d running now", list.installed, list.enabled, list.running);
+    }
+    r = add(R_PS5_BROWSE, K_ACTION, W_NOW, "Browse GameBanana",
+            "Find mods, stages and plugins. New downloads start switched off.");
+    add(R_PS5_MOD_TOOLS, K_ACTION, W_NOW, "Manage mod library",
+        "Set load order, check conflicts and updates, or share a mod list with desktop players.");
+    if (list.installed > PS5_MOD_PREVIEW)
+        add(R_PS5_LIBRARY, K_ACTION, W_NOW, "All installed mods", "Manage the complete library on this PS5.");
+    for (int i = 0; i < list.installed && i < PS5_MOD_PREVIEW; ++i) {
+        r = add(R_MOD_FIRST + i, K_CHOICE, list.mods[i].enabled == list.mods[i].running ? W_NOW : W_RESTART, "", NULL);
+        snprintf(r->label, sizeof r->label, "%.44s", list.mods[i].title);
+        snprintf(r->value, sizeof r->value, "%s", list.mods[i].enabled ? "On" : "Off");
+        int status = list.mods[i].status;
+        const char *summary = status == SSU_MOD_EDIT ? "Pending" : status == SSU_MOD_LOADED ? "Loaded" :
+            status == SSU_MOD_FAILED ? "Failed" : status == SSU_MOD_SKIPPED ? "Skipped" :
+            status == SSU_MOD_PARTIAL ? "Partial" : status == SSU_MOD_STOP ? "Running" :
+            status == SSU_MOD_CHANGED ? "Restart" : status == SSU_MOD_START ? "Next launch" : "";
+        snprintf(r->note, sizeof r->note, "%s", summary);
+        help_set(r, status == SSU_MOD_FAILED || status == SSU_MOD_SKIPPED || status == SSU_MOD_PARTIAL ?
+            "Open Mod Browser > Installed, select this mod and press Square for the reason and next steps." :
+            "Switch on or off here. Changes save together when you leave Mods. Reopen SSU for pending changes.");
+    }
+    if (list.pending)
+        add(R_PS5_MOD_DISCARD, K_ACTION, W_NOW, "Discard changes", "Restore the switches to their last saved values.");
+    r = add(R_MOD_CODE, K_CHOICE, W_RESTART, MOD_SWITCH_CODE_TITLE,
+            "Auto enables extra costume slots while mods run. Other players must match the active patch state. Reopen SSU to apply.");
+    snprintf(r->value, sizeof r->value, "%s", list.patches < 0 ? "Auto" : list.patches ? "On" : "Off");
+    snprintf(r->note, sizeof r->note, "Now %s", rt_code_patches_on() ? "on" : "off");
+}
+#else
 static ModSwitch menu_mods[MENU_MODS];
 static int nmenu_mods = -1, menu_mods_code = -1; /* (-1: read again when the page shows) */
 
@@ -946,6 +1052,8 @@ static void mod_flip(const Row *row)
     changed(W_RESTART);
 }
 
+#endif
+
 /* Why a room can't be joined, in a few words (the help has the whole of it). */
 static const char *room_short(const NetRoom *x)
 {
@@ -961,12 +1069,21 @@ static void room_rows(void)
     int can = 0;
     for (int i = 0; i < nlobby_rooms; i++)
         can += lobby_rooms[i].joinable && !lobby_rooms[i].mine;
+#ifdef __PROSPERO__
+    Row *r = add(R_ROOMS, K_ACTION, W_NONE, "Rooms", "Every room of your lobby code, of any game version or mods. " SELECT_TO "list them again. "
+                                                     "The ones you can join are in Local Wireless > Rooms List too.");
+#else
     Row *r = add(R_ROOMS, K_ACTION, W_NONE, "Rooms", "Every room of your lobby code, of any game version or mods. A: list them again. "
                                                      "The ones you can join are in Local Wireless > Rooms List too.");
+#endif
     if (rooms_state == NET_ROOMS_ASKING)
         snprintf(r->value, sizeof r->value, "asking the lobby...");
     else if (rooms_state == NET_ROOMS_NO_ANSWER)
+#ifdef __PROSPERO__
+        snprintf(r->value, sizeof r->value, ui_text("no answer from the lobby (" SELECT_TO "ask again)"));
+#else
         snprintf(r->value, sizeof r->value, ui_text("no answer from the lobby (A: ask again)"));
+#endif
     else if (!nlobby_rooms)
         snprintf(r->value, sizeof r->value, "none");
     else
@@ -976,7 +1093,11 @@ static void room_rows(void)
     int end = room_view + ROOM_PAGE < nlobby_rooms ? room_view + ROOM_PAGE : nlobby_rooms;
     if (room_view > 0)
     {
+#ifdef __PROSPERO__
+        r = add(R_ROOMS_PREV, K_ACTION, W_NONE, "Earlier rooms", SELECT_HINT "the rooms before these.");
+#else
         r = add(R_ROOMS_PREV, K_ACTION, W_NONE, "Earlier rooms", "A: the rooms before these.");
+#endif
         snprintf(r->value, sizeof r->value, "%d-%d", room_view - ROOM_PAGE + 1 > 1 ? room_view - ROOM_PAGE + 1 : 1, room_view);
     }
     u32 picked = net_rooms_picked();
@@ -995,23 +1116,39 @@ static void room_rows(void)
                      x->details);
             continue;
         }
+#ifdef __PROSPERO__
+        snprintf(r->value, sizeof r->value, ui_text("%d/%d players, %s%s"), x->players, x->most, x->open ? "open" : "full or closed",
+                 picked && x->host == picked && !x->mine ? " - picked: first in your Rooms List" : x->open && !x->mine ? " - " SELECT_TO "join"
+                                                                                                                       : "");
+#else
         snprintf(r->value, sizeof r->value, ui_text("%d/%d players, %s%s"), x->players, x->most, x->open ? "open" : "full or closed",
                  picked && x->host == picked && !x->mine ? " - picked: first in your Rooms List" : x->open && !x->mine ? " - A: join"
                                                                                                                        : "");
+#endif
         if (x->mine)
             help_set(r, "Your own room, %d of %d players: other players of your game find it in their Rooms List.\n%s", x->players, x->most,
                      x->details);
         else if (x->open)
+#ifdef __PROSPERO__
+            help_set(r, "%s's room, %d of %d players. " SELECT_TO "put it first in Local Wireless > Rooms List, then close this menu "
+                        "and pick it there.\n%s",
+                     host, x->players, x->most, x->details);
+#else
             help_set(r, "%s's room, %d of %d players. A: put it first in Local Wireless > Rooms List, then close this menu "
                         "and pick it there.\n%s",
                      host, x->players, x->most, x->details);
+#endif
         else
             help_set(r, "%s's room is full or closed for now (%d of %d players). Once it opens, it is in Local Wireless > Rooms List.\n%s",
                      host, x->players, x->most, x->details);
     }
     if (end < nlobby_rooms)
     {
+#ifdef __PROSPERO__
+        r = add(R_ROOMS_NEXT, K_ACTION, W_NONE, "More rooms", SELECT_HINT "the rooms after these.");
+#else
         r = add(R_ROOMS_NEXT, K_ACTION, W_NONE, "More rooms", "A: the rooms after these.");
+#endif
         snprintf(r->value, sizeof r->value, "%d-%d of %d", end + 1, end + ROOM_PAGE < nlobby_rooms ? end + ROOM_PAGE : nlobby_rooms, nlobby_rooms);
     }
     int others = can - (picked != 0); /* (the game's Rooms List: the picked room, then a page of GAME_LIST of the others) */
@@ -1021,7 +1158,11 @@ static void room_rows(void)
         game_pages = pages;
         r = add(R_ROOMS_GAME_PAGE, K_ACTION, W_NONE, "Game's Rooms List shows", "The game's own Rooms List (Local Wireless) holds 24 rooms: "
                                                                                 "A shows the next 24 of the ones you can join there (the room you picked always comes first).");
+#ifdef __PROSPERO__
+        snprintf(r->value, sizeof r->value, ui_text("rooms %d-%d of %d (" SELECT_HINT "next)"), pg * GAME_LIST + 1, pg * GAME_LIST + GAME_LIST < others ? pg * GAME_LIST + GAME_LIST : others, others);
+#else
         snprintf(r->value, sizeof r->value, ui_text("rooms %d-%d of %d (A: next)"), pg * GAME_LIST + 1, pg * GAME_LIST + GAME_LIST < others ? pg * GAME_LIST + GAME_LIST : others, others);
+#endif
     }
 }
 
@@ -1207,11 +1348,14 @@ static void build(void)
         wheel_free_page = -1; /* (a page shown again, or the menu opened again: the view follows the cursor) */
     nrows = 0;
     Row *r;
+#ifndef __PROSPERO__
     DisplaySettings ds;
     display_settings(&ds);
+#endif
     PadInfo *pad = pad_slot >= 0 && pads[pad_slot].connected ? &pads[pad_slot] : NULL;
     switch (page)
     {
+#ifndef __PROSPERO__
     case P_DISPLAY:
 #ifdef __APPLE__
         r = add(R_WINDOW, K_CHOICE, W_NOW, "Window mode", "Windowed: a normal window. Borderless and Fullscreen: macOS's full screen, in a space of its own. Option+Return switches too.");
@@ -1344,6 +1488,7 @@ static void build(void)
         note_env(r, "SSBU_RENDERER");
 #endif
         break;
+#endif
     case P_PADS:
         if (!npads_connected)
         {
@@ -1355,6 +1500,10 @@ static void build(void)
             r = add(R_CTRLS, K_ACTION, W_NONE, "Customize controllers...", "Each connected controller's buttons, sticks and rumble: one row a controller.");
             snprintf(r->value, sizeof r->value, "%d connected", npads_connected);
         }
+#ifdef __PROSPERO__
+        if (npads_connected >= 2)
+            add(R_ASSIGN, K_ACTION, W_NONE, "Switch player...", "Confirm on each DualSense in player order.");
+#else
         if (npads_connected >= 2) /* (one controller has nothing to switch) */
             add(R_ASSIGN, K_ACTION, W_NONE, "Switch player...", "Choose which controller is player 1, 2, 3 ...: press A on each, in order.");
         r = add(R_KEYBOARD, K_CHOICE, W_NOW, "Keyboard player",
@@ -1375,6 +1524,7 @@ static void build(void)
         snprintf(r->value, sizeof r->value, "%s", on_off(pad_background()));
         r = add(R_PADS_FILE, K_ACTION, W_NONE, "Open controllers.ini", "Everything else, by hand: settings per kind of pad, more remaps. Changes there count at the next start.");
         snprintf(r->value, sizeof r->value, "%s", pad_ini_path());
+#endif
         break;
     case P_CTRLS:
         r = add(R_CTRLS_BACK, K_ACTION, W_NONE, "< Back", "Back to the controllers.");
@@ -1398,19 +1548,27 @@ static void build(void)
         snprintf(r->value, sizeof r->value, "Controllers");
         if (pad)
         {
+#ifndef __PROSPERO__
             r = add(R_PAD_LAYOUT, K_CHOICE, W_NOW, "Face buttons",
                     "By position: as on a Switch pad, the right button is A. By label: the letter printed on the pad (an Xbox pad's A is A; PlayStation pads stay by position).");
             snprintf(r->value, sizeof r->value, "%s", pad->layout ? "by label" : "by position");
+#endif
             add(R_PAD_REMAP, K_ACTION, W_NOW, "Buttons...", "Which control on this pad is each of the game's buttons.");
             add(R_PAD_STICKS, K_ACTION, W_NONE, "Sticks...", "Stick scaling and calibration, the dead zone and stick taunts.");
             add(R_PAD_RUMBLEPAGE, K_ACTION, W_NONE, "Rumble...", "Rumble on or off, its strength for this controller, and a test.");
             add(R_PAD_INPUTS, K_ACTION, W_NONE, "Test inputs...", "The sticks' and triggers' numbers live: what the game gets, what the pad reports, the adapter's centre, reach and speed. Moving a stick does not move the menu there.");
             r = add(R_PAD_DPAD, K_CHOICE, W_NOW, "D-pad moves", "On: the D-pad drives the left stick (tap to walk, double-tap to dash) and no longer presses the taunt buttons. Off: the D-pad is the D-pad.");
             snprintf(r->value, sizeof r->value, "%s", on_off(pad->dpad_moves));
+#ifdef __PROSPERO__
+            r = add(R_PAD_TRIGGER, K_CHOICE, W_NOW, "Trigger press point",
+                    "How far L2 or R2 must move before the game registers a press.");
+            snprintf(r->value, sizeof r->value, "%d%%%s", pad->trigger, pad->trigger == trigger_default(pad) ? " (default)" : "");
+#else
             r = add(R_PAD_TRIGGER, K_CHOICE, W_NOW, "Trigger press point",
                     pad_is_gc(pad) ? "How far L / R are pulled before the game counts them as pressed. (1:1 w/ Switch) is the game's own press point."
                                    : "How far a trigger is pulled before it counts as ZL / ZR. (default) marks the value the game starts with.");
             snprintf(r->value, sizeof r->value, "%d%%%s", pad->trigger, pad->trigger != trigger_default(pad) ? "" : pad_is_gc(pad) ? " (1:1 w/ Switch)" : " (default)");
+#endif
             add(R_PAD_RESET, K_ACTION, W_NOW, "Reset controller to defaults", "Everything set for this controller on these pages (face buttons, buttons, dead zone, stick range, stick taunts, rumble strength, D-pad moves, trigger press point) goes back to the defaults. Asks first.");
             set_pad_notes(pad);
         }
@@ -1433,8 +1591,13 @@ static void build(void)
         if (assign_n <= PAD_SLOTS && free_pad)
         {
             char label[40];
+#ifdef __PROSPERO__
+            snprintf(label, sizeof label, "Press %s for player %d", ps5_confirm_name(), assign_n);
+            add(R_ASSIGN_WAIT, K_ACTION, W_NONE, label, "Use the controller that should be this player.");
+#else
             snprintf(label, sizeof label, "Press A for player %d", assign_n);
             add(R_ASSIGN_WAIT, K_ACTION, W_NONE, label, "Press A on the controller that should be this player.");
+#endif
         }
         break;
     }
@@ -1444,10 +1607,16 @@ static void build(void)
         for (int i = 0; pad && i < 16; i++)
         {
             int b = REMAP_ORDER[i];
+#ifdef __PROSPERO__
+            r = add(R_REMAP_FIRST + b, K_ACTION, W_NOW, ps5_control_label(b),
+                    "Select a binding, then press the new control. Square restores the default.");
+            ps5_binding_text(r->value, sizeof r->value, pad->map[b]);
+#else
             char label[24];
             snprintf(label, sizeof label, "%s", pad_button_name(b));
             r = add(R_REMAP_FIRST + b, K_ACTION, W_NOW, label, "A or Enter: then press the control for this button. Y or Delete: its default again.");
             snprintf(r->value, sizeof r->value, "%s", pad->map[b]);
+#endif
         }
         if (pad)
             add(R_REMAP_RESET, K_ACTION, W_NOW, "Reset buttons to defaults", "Every button of this controller back to its default control. Asks first.");
@@ -1563,7 +1732,11 @@ static void build(void)
         {
             PadState st;
             pad_get((u32)pad->slot, &st);
+#ifdef __PROSPERO__
+            static const char *const STICKS[2] = {"Left stick", "Right stick"};
+#else
             static const char *const STICKS[2] = {"Left stick", "C stick"};
+#endif
             for (int k = 0; k < 2; k++)
             {
                 i32 x = k ? st.rx : st.lx, y = k ? st.ry : st.ly;
@@ -1579,8 +1752,12 @@ static void build(void)
                 snprintf(r->value, sizeof r->value, "%d / %d (seen %d to %d / %d to %d)", pad->axis[i], pad->axis[i + 1], pad->axis_lo[i], pad->axis_hi[i],
                          pad->axis_lo[i + 1], pad->axis_hi[i + 1]);
             }
+#ifdef __PROSPERO__
+            r = add(R_NONE, K_INFO, W_NONE, "L2 / R2", "Current trigger pressure and the range reported by the DualSense.");
+#else
             r = add(R_NONE, K_INFO, W_NONE, "L / R trigger",
                     "The triggers (L / R) as this pad reports them, and the least and most seen since it was plugged in (or the recalibration under Sticks).");
+#endif
             snprintf(r->value, sizeof r->value, "%d / %d (seen %d to %d / %d to %d)", pad->axis[4], pad->axis[5], pad->axis_lo[4], pad->axis_hi[4],
                      pad->axis_lo[5], pad->axis_hi[5]);
             if (have_ua)
@@ -1618,6 +1795,22 @@ static void build(void)
     }
     case P_ONLINE:
     {
+#ifdef __PROSPERO__
+        { /* (the network this start plays on: services.py's home sets SSU_ONLINE_NETWORK once, before the game) */
+            const char *network = getenv("SSU_ONLINE_NETWORK");
+            int infinity = network && !strcmp(network, "infinity"), offline = network && !strcmp(network, "offline");
+            r = add(R_PS5_NETWORK, K_ACTION, W_RESTART, "Online network",
+                    "Where SSU plays online: the OpenSmash servers with an OpenSmash account, Infinity with an Infinity account "
+                    "(you sign in with your phone), or Offline. Close and reopen SSU from PS5 Home to switch.");
+            snprintf(r->value, sizeof r->value, "%s", infinity ? "Infinity" : offline ? "Offline" : "OpenSmash");
+            if (infinity)
+                add(R_PS5_ACCOUNT, K_ACTION, W_NOW, ps5_authenticated() ? "Infinity account" : "Sign in to Infinity",
+                    "Scan the QR code with your phone and sign in to Infinity there. An active account also works from the game's Online tile.");
+            else if (!offline)
+                add(R_PS5_ACCOUNT, K_ACTION, W_NOW, ps5_authenticated() ? "OpenSmash account" : "Sign in to OpenSmash",
+                    "Use the official OpenSmash account page. An active account also works from the game's Online tile.");
+        }
+#endif
         const char *launcher = net_private_play() ? "Host / Join (this start)" : getenv("SSBU_NET_RELAY") && *getenv("SSBU_NET_RELAY") ? "SSBU_NET_RELAY set" : getenv("SSBU_NET_HOST") && *getenv("SSBU_NET_HOST") ? "hosting (launcher)"
                                                                                                                                                                   : NULL;
         r = add(R_NET_STATUS, K_INFO, W_NONE, "Now", "What the game is connected to.");
@@ -1737,7 +1930,12 @@ static void build(void)
         }
         for (int i = 1; i < nrows; i++)
         {
+#ifdef __PROSPERO__
+            if (rows[i].id == R_NET_COPY_CODE || (rows[i].id == R_NET_ROLLBACK && rows[i].kind == K_INFO) ||
+                rows[i].id == R_PS5_ACCOUNT || rows[i].id == R_PS5_NETWORK)
+#else
             if (rows[i].id == R_NET_COPY_CODE || (rows[i].id == R_NET_ROLLBACK && rows[i].kind == K_INFO))
+#endif
                 continue; /* (no setting: nothing overrides it) */
 #ifdef __APPLE__
             if (rows[i].id == R_NET_ROLLBACK && launcher)
@@ -1756,7 +1954,21 @@ static void build(void)
     case P_MODS:
         mods_rows(!same);
         break;
+#ifdef __PROSPERO__
+    case P_DEBUG:
+        add(R_UNLOCK_BASE, K_ACTION, W_NOW, "Unlock all base fighters",
+            "Unlock the challengers and Mii fighter types on this save. Installed DLC fighters are handled separately.");
+        break;
+#endif
     case P_EXP: /* (features still being tried: each is saved, and takes effect at the next start; docs/adr/0001) */
+#ifdef __PROSPERO__
+        r = add(R_PS5_CROSS_SELECT, K_CHOICE, W_RESTART, "Cross to select",
+                "Use Cross to select and Circle to go back in menus. Off keeps Circle to select. "
+                "Fights and their pause screens keep your regular controls. Close and reopen SSU to apply.");
+        snprintf(r->value, sizeof r->value, "%s", on_off(menu_cross_saved()));
+        if (menu_cross_saved() != ps5_cross_select())
+            snprintf(r->note, sizeof r->note, "Reopen SSU to switch buttons");
+#endif
         r = add(R_UW_ONLINE, display_shape_locked() ? K_INFO : K_CHOICE, W_RESTART, "Ultrawide online",
                 "Experimental. Keeps your aspect ratio in online matches instead of 16:9. A mistake in this feature changes "
                 "the fight for you and your opponent, and can make the match go out of sync. Takes effect when the game starts again.");
@@ -1798,13 +2010,23 @@ static void build(void)
         r = add(R_VOLUME, K_CHOICE, W_NOW, "Volume", "The game's whole sound, over the game's own sound settings; 0% is silent.");
         snprintf(r->value, sizeof r->value, "%d%%", audio_master_volume());
         note_env(r, "SSBU_VOLUME");
+#ifdef __PROSPERO__
+        r = add(R_OVERLAY, K_CHOICE, W_NOW, "FPS counter",
+                "Show the average frame rate over the last second and a frame time graph in the top left. Taller bars mean longer gaps between frames.");
+        snprintf(r->value, sizeof r->value, "%s", on_off(overlay_on ? *overlay_on : display_overlay()));
+#endif
     }
         add(R_RESTART, K_ACTION, W_NONE, "Restart the game", "Starts the game again (for the settings with an amber square). A match in progress is lost.");
         add(R_QUIT, K_ACTION, W_NONE, "Quit the game", "Closes the game. A match in progress is lost.");
+#ifdef __PROSPERO__
+        const char *const KEYS[][2] = {{"R1 + Touchpad", "Settings"}, {"L1 + Touchpad", "Debug"},
+            {"L1 / R1", "Change tabs"}, {ps5_confirm_name(), "Select"}, {ps5_back_name(), "Back"}};
+#else
 #ifdef __APPLE__
         static const char *const KEYS[][2] = {{"Esc / Home button", "this menu (or hold - and + for a second)"}, {"F1, Cmd+1", "frame rate on / off"}, {"F2, Cmd+2", "details"}, {"F3, Cmd+3", "screenshot (screenshots folder)"}, {"Option+Return", "full screen (or Ctrl+Cmd+F)"}};
 #else
         static const char *const KEYS[][2] = {{"Esc / Home button", "this menu (or hold - and + for a second)"}, {"F1", "frame rate on / off"}, {"F2", "details"}, {"F3", "screenshot (screenshots folder)"}, {"F11, Alt+Enter", "full screen"}};
+#endif
 #endif
         for (u32 i = 0; i < sizeof KEYS / sizeof *KEYS; i++)
         {
@@ -1821,6 +2043,7 @@ static void build(void)
     }
     static Row packed[MENU_ROWS];
     int n = 0, cur = sel[page];
+#ifndef __PROSPERO__
     if (page == P_DISPLAY)
     { /* the rows in sections, each under a slim name (the page has 12 rows: they are easier to find in groups) */
         enum { H = 0 };
@@ -1907,6 +2130,7 @@ static void build(void)
                 }
         return;
     }
+#endif
     /* an empty row, with a line across it, wherever the rows that can be chosen meet those that cannot */
     for (int i = 0; i < nrows && n < MENU_ROWS; i++)
     {
@@ -2017,12 +2241,23 @@ static void change(const Row *row, int dir)
         picks_on[k] = !picks_on[k];
         return;
     }
+#ifdef __PROSPERO__
+    if (row->id == R_MOD_CODE) {
+        ps5_service_open("patch", dir < 0 ? -1 : 1);
+        return;
+    }
+    if (row->id >= R_MOD_FIRST && row->id < R_MOD_FIRST + PS5_MOD_PREVIEW) {
+        ps5_service_open("toggle", row->id - R_MOD_FIRST);
+        return;
+    }
+#else
     if (row->id == R_MOD_CODE || (row->id >= R_MOD_FIRST && row->id < R_MOD_FIRST + nmenu_mods))
     {
         (void)dir;
         mod_flip(row);
         return;
     }
+#endif
     DisplaySettings ds;
     display_settings(&ds);
     PadInfo *pad = pad_slot >= 0 && pads[pad_slot].connected ? &pads[pad_slot] : NULL;
@@ -2195,6 +2430,19 @@ static void change(const Row *row, int dir)
         display_set_aspect(SHAPES[i]);   /* (taken at the next frame) */
         break;
     }
+#ifdef __PROSPERO__
+    case R_PS5_CROSS_SELECT:
+    {
+        int on = !menu_cross_saved();
+        if (!settings_ini_set(display_ini_path(), NULL, "ps5_cross_select", on ? "1" : "0")) {
+            menu_toast("Could not save menu controls.");
+            return;
+        }
+        saved_cross = on;
+        menu_toast(on == ps5_cross_select() ? "Current menu controls kept." : "Reopen SSU to switch menu controls.");
+        return;
+    }
+#endif
     case R_UW_ONLINE:
     {
         int on = !display_uw_online_saved();
@@ -2696,7 +2944,37 @@ static void action(const Row *row)
         menu_toast("controllers.ini opened in another window (changes there count at the next start)");
         break;
     }
+#ifdef __PROSPERO__
+    case R_PS5_BROWSE:
+        ps5_service_open("browse", 0);
+        break;
+    case R_PS5_MOD_APPLY:
+        ps5_service_open("apply_mods", 0);
+        break;
+    case R_PS5_MOD_DISCARD:
+        ps5_service_open("discard_mods", 0);
+        break;
+    case R_PS5_LIBRARY:
+        ps5_service_open("library", 0);
+        break;
+    case R_PS5_MOD_TOOLS:
+        ps5_service_open("tools", 0);
+        break;
+    case R_PS5_ACCOUNT:
+        ps5_service_open("account", 0);
+        break;
+    case R_PS5_NETWORK:
+        ps5_service_open("network", 0);
+        break;
+    case R_UNLOCK_BASE:
+        ps5_request_roster_unlock();
+        break;
+#endif
     case R_RESTART:
+#ifdef __PROSPERO__
+        settings_restart();
+        break;
+#endif
     case R_QUIT:
         confirm = row->id;
         break;
@@ -2723,6 +3001,7 @@ static void action(const Row *row)
         break;
     }
 #endif
+#ifndef __PROSPERO__
     case R_MODS_OFF:
         if (!mods_switch_set("--all", 0))
         {
@@ -2733,6 +3012,7 @@ static void action(const Row *row)
             menu_mods[i].on = 0;
         changed(W_RESTART);
         break;
+#endif
     }
 }
 
@@ -2756,6 +3036,10 @@ enum
     NB_R = 128,
     NB_Y = 256,
     NB_PLUS = 512
+#ifdef __PROSPERO__
+    , NB_X = 1024,
+    NB_R3 = 2048
+#endif
 };
 
 static int glyph_slot = -1;  /* the pad pressed last, -1 none yet, -2 the keyboard */
@@ -2776,7 +3060,11 @@ static u64 pad_nav(int *combo, u32 *guide)
         PadState p;
         if (!pad_get(s, &p))
             continue;
+#ifdef __PROSPERO__
+        u64 b = p.menu_buttons;
+#else
         u64 b = p.buttons;
+#endif
         if (b & 1ull << 13 || p.ly > 16384)
             nb |= NB_UP;
         if (b & 1ull << 15 || p.ly < -16384)
@@ -2793,6 +3081,10 @@ static u64 pad_nav(int *combo, u32 *guide)
             nb |= NB_L;
         if (b & (1ull << 7 | 1ull << 9))
             nb |= NB_R;
+#ifdef __PROSPERO__
+        if (b & 1ull << 2)
+            nb |= NB_X;
+#endif
         if (b & 1ull << 3)
             nb |= NB_Y;
         if (b & 1ull << 10)
@@ -2804,7 +3096,19 @@ static u64 pad_nav(int *combo, u32 *guide)
             glyph_slot = (int)s; /* (the pad used last: the NEWS tab shows its Y) */
         glyph_held = used ? glyph_held | 1u << s : glyph_held & ~(1u << s);
         if (pads[s].connected && pads[s].raw & 1u << PAD_RAW_GUIDE_BIT)
+#ifdef __PROSPERO__
+            *guide |= 1;   /* (bit 1 and 2: the PS5's own combinations, below) */
+#else
             *guide = 1;
+#endif
+#ifdef __PROSPERO__
+        if ((b & (1ull << 5)) && ps5_service_active())
+            nb |= NB_R3;
+        if ((b & (1ull << 6 | 1ull << 11)) == (1ull << 6 | 1ull << 11))
+            *guide |= 2; /* L1 and touchpad on the same controller */
+        if ((b & (1ull << 7 | 1ull << 11)) == (1ull << 7 | 1ull << 11))
+            *guide |= 4; /* R1 and touchpad: Settings, without holding Options */
+#endif
     }
     if (open_ && (page == P_INPUTS || cal_open))
         nb &= ~(NB_UP | NB_DOWN | NB_LEFT | NB_RIGHT); /* (the sticks are being tested: they must not move the menu; B goes back) */
@@ -3120,7 +3424,12 @@ static void event(int ev, unsigned ch)
         }
         if (ev == EV_A || ev == EV_ENTER || (ev == EV_CHAR && ch == ' '))
         {
+#ifdef __PROSPERO__
+            if (foot == 1) settings_restart();
+            else confirm = R_QUIT;
+#else
             confirm = foot == 1 ? R_RESTART : R_QUIT;
+#endif
             return;
         }
         if (ev == EV_DEL)
@@ -3235,7 +3544,11 @@ static void mouse_press(int v)
         event(EV_B, 0);
         break;
     case HIT_RESTART:
+#ifdef __PROSPERO__
+        settings_restart();
+#else
         confirm = R_RESTART;
+#endif
         break;
     case HIT_QUIT:
         confirm = R_QUIT;
@@ -3625,6 +3938,28 @@ static int news_frame(u64 nb, int *toggle)
     return 1;
 }
 
+#ifdef __PROSPERO__
+/* Only a recent in-game confirmation may open the system browser. Neither a
+ * controller press in Settings nor background connectivity polling counts. */
+static ULONGLONG game_confirm;
+int gfx_present_again(void);
+void ps5_online_request(void)
+{
+    if (ps5_authenticated() || menu_blocks_input() || osk_state) return;
+    ULONGLONG at = __atomic_exchange_n(&game_confirm, 0, __ATOMIC_ACQ_REL);
+    if (!at || GetTickCount64() - at > 3000 || !ps5_service_open("online", 0)) return;
+    /* Like the software keyboard, this runs on the requesting guest thread.
+     * The service itself never calls the GPU and can wait for the browser. */
+    while (ps5_service_active()) {
+        gfx_present_again();
+        Sleep(16);
+    }
+    if (ps5_authenticated()) {
+        for (int i = 0; i < 50 && net_configured() && !net_local_ip(); ++i) Sleep(100);
+    }
+}
+#endif
+
 int menu_frame(int *overlay, int f3)
 {
     if (!ui_locale_initialized) ui_locale_load(display_ini_path());
@@ -3661,7 +3996,42 @@ int menu_frame(int *overlay, int f3)
         return 0;
     }
     int focused = gfx_window_focused();
+#ifdef __PROSPERO__
+    int toggle = (guide & 1) && !(guide_held & 1) && (focused || open_);
+#else
     int toggle = guide && !guide_held && (focused || open_);
+#endif
+#ifdef __PROSPERO__
+    int was_mod_tab = open_ && page == P_MODS;
+    if (ps5_service_active()) {
+        int buttons = ((nb & NB_UP) ? PS5_UP : 0) | ((nb & NB_DOWN) ? PS5_DOWN : 0)
+                    | ((nb & NB_LEFT) ? PS5_LEFT : 0) | ((nb & NB_RIGHT) ? PS5_RIGHT : 0)
+                    | ((nb & NB_A) ? PS5_ACCEPT : 0) | ((nb & NB_B) ? PS5_BACK : 0)
+                    | ((nb & NB_L) ? PS5_PREV : 0) | ((nb & NB_R) ? PS5_NEXT : 0)
+                    | ((nb & NB_X) ? PS5_SEARCH : 0) | ((nb & NB_Y) ? PS5_LIBRARY : 0)
+                    | ((nb & NB_R3) ? PS5_FILTER : 0)
+                    | ((nb & NB_PLUS) ? PS5_DONE : 0);
+        releasing = 1;
+        nav_wait_release = 1;
+        nav_held = nb;
+        guide_held = guide;
+        combo_since = 0;
+        combo_armed = !combo;
+        __atomic_store_n(&game_confirm, 0, __ATOMIC_RELEASE);
+        ps5_service_input(buttons);
+        return 0;
+    }
+    if (!menu_blocks_input() && !osk_state && (nb & NB_A) && !(nav_held & NB_A))
+        __atomic_store_n(&game_confirm, now, __ATOMIC_RELEASE);
+    if ((guide & 6) && !(guide_held & 6) && (focused || open_) && !osk_state && !news_open_) {
+        toggle = 1;
+        if (!open_) {
+            page = (guide & 2) ? P_DEBUG : P_PADS;
+            foot = 0;
+            sel[page] = top[page] = 0;
+        }
+    }
+#endif
     guide_held = guide;
     if (combo && combo_armed && (focused || open_))
     {
@@ -3851,7 +4221,11 @@ int menu_frame(int *overlay, int f3)
         for (int i = 0; i < PAD_SLOTS; i++)
         {
             PadState ps;
+#ifdef __PROSPERO__
+            if (pads[i].connected && pad_get((u32)i, &ps) && (ps.menu_buttons & 1ull))
+#else
             if (pads[i].connected && pad_get((u32)i, &ps) && (ps.buttons & 1ull))
+#endif
             {
                 any = 1;
                 if (who < 0 && assign_free(&pads[i]) && !(sel[page] < nrows && rows[sel[page]].id == R_ASSIGN_BACK))
@@ -3909,6 +4283,13 @@ int menu_frame(int *overlay, int f3)
         osk_scripted = 0;
         InterlockedExchange(&osk_state, 0);
     }
+#ifdef __PROSPERO__
+    if (was_mod_tab && (!open_ || page != P_MODS) && !ps5_service_active()) {
+        Ps5ModList edits;
+        ps5_read_mods(&edits);
+        if (edits.pending) ps5_service_open("apply_mods", 0);
+    }
+#endif
     match_follow();
     if (open_)
     {
@@ -4554,6 +4935,9 @@ static void news_letter(const NewsPost *p, int pic, const char *text, float cx, 
 enum { PADK_GC, PADK_SWITCH, PADK_XBOX, PADK_PS, PADK_KEYS };
 static int news_pad_kind(int *xbox_labels, char *key, size_t key_size)
 {
+#ifdef __PROSPERO__
+    return PADK_PS; /* The native driver reports "dualsense", not an Xbox pad. */
+#endif
     int slot = glyph_slot >= 0 && pads[glyph_slot].connected ? glyph_slot : -1;
     for (int i = 0; slot < 0 && glyph_slot != -2 && i < PAD_SLOTS; i++)
         if (pads[i].connected)
@@ -4672,6 +5056,12 @@ static void news_glyph_a(float cx, float cy, float r, float al, float px, const 
     {
         tab_circle(cx, cy, r, DARK);
         tab_ring(cx, cy, r - 1 * px, 2 * px, news_rgb(120, 122, 132, al));
+#ifdef __PROSPERO__
+        if (!ps5_cross_select()) {
+            tab_ring(cx, cy, r * .53f, r * .17f, news_rgb(255, 115, 125, al));
+            break;
+        }
+#endif
         float a = r * 0.42f, t = r * 0.17f > 2.5f * px ? r * 0.17f : 2.5f * px;
         unsigned c = news_rgb(110, 160, 255, al);
         tab_stroke(cx - a, cy - a, cx + a, cy + a, t, c);
@@ -4968,6 +5358,64 @@ static void news_tab_draw(float w, float h, float s, float yoff)
     }
 }
 
+#ifdef __PROSPERO__
+static void settings_hit(int kind, int index, float x, float y, float w, float h, float mid)
+{
+    static const int kinds[] = {HIT_PAGE, HIT_PREV, HIT_NEXT, HIT_ROW, HIT_RESTART, HIT_QUIT, HIT_YES, HIT_NO};
+    const Row *r = kind == SSU_ROW ? &rows[top[page] + index] : NULL;
+    Hit *hit = hit_add(x, y, w, h, kinds[kind], r ? r->id : index, 0);
+    if (r) {
+        snprintf(hit->label, sizeof hit->label, "%s", r->label);
+        hit->value_x = x + w * .40f;
+        hit->value_mid = mid;
+    }
+}
+
+static void settings_ps5(float w, float h, const char *message)
+{
+    _Static_assert(PAGES == SSU_TABS, "Update PS5 settings tab widths");
+    static SsuSettings v;
+    memset(&v, 0, sizeof v);
+    v.hit = settings_hit;
+    for (int i = 0; i < PAGES; ++i) v.tabs[i] = ui_text(PAGE_NAMES[i]);
+    v.active = SUB_PAGE(page) ? P_PADS : page;
+    v.debug = page == P_DEBUG;
+    v.message = message;
+    v.count = nrows;
+    v.foot = at_foot() ? foot : 0;
+    v.selected = sel[page];
+    int *first = &top[page];
+    view_fit = nrows < SSU_VISIBLE ? nrows : SSU_VISIBLE;
+    if (wheel_free_page == page && wheel_free_sel != sel[page]) wheel_free_page = -1;
+    if (wheel_free_page != page && !v.foot) {
+        if (*first > v.selected) *first = v.selected;
+        if (v.selected >= *first + SSU_VISIBLE) *first = v.selected - SSU_VISIBLE + 1;
+    }
+    if (*first > nrows - view_fit) *first = nrows - view_fit;
+    if (*first < 0) *first = 0;
+    v.first = *first;
+    for (int i = 0; i < view_fit; i++) {
+        const Row *r = &rows[v.first + i];
+        int literal = r->kind == K_TEXT || r->id == R_NET_NAME || r->id == R_NET_STATUS || r->id == R_MOD_CODE;
+        v.rows[i] = (SsuSetting){r->label, literal ? r->value : ui_text(r->value), r->note,
+            r->kind != K_INFO, r->kind == K_CHOICE, r->id == R_SPACER, r->when == W_RESTART, r->warn};
+    }
+    if (v.foot) {
+        v.title = v.foot == 1 ? "How to apply" : "Quit game";
+        v.help = v.foot == 1 ? "Gold marks settings that apply on the next launch. Finish your match, then close and reopen SSU from PS5 Home."
+                             : "Close the game. You will lose any match in progress.";
+    } else if (v.selected >= 0 && v.selected < nrows) {
+        const Row *r = &rows[v.selected];
+        v.title = r->label;
+        v.help = r->help;
+        v.restart = r->when == W_RESTART;
+        if (r->id == R_UNLOCK_BASE) v.note = "Applies to the active save";
+        else if (r->note[0]) v.note = r->note;
+    } else v.title = v.tabs[v.active];
+    ps5_settings_draw(&v, w, h);
+}
+#endif
+
 void menu_draw(float w, float h)
 {
     if (wait_on)
@@ -4976,6 +5424,17 @@ void menu_draw(float w, float h)
         return;
     }
     float s = h / 1080.0f;
+#ifdef __PROSPERO__
+    static Ps5ServiceView service;
+    if (ps5_service_view(&service)) {
+        if (service.kind) {
+            ps5_mod_draw(&service, w, h);
+            return;
+        }
+        ps5_settings_service(&service, w, h);
+        return;
+    }
+#endif
     static int entries_seen;
     static ULONGLONG on_menu_since;
     static int entry_wait = NEWS_ENTRY_WAIT_MS;
@@ -5023,10 +5482,12 @@ void menu_draw(float w, float h)
     draw_h = h;
     const unsigned WHITE = OVL_RGBA(240, 240, 245, 255), GREY = OVL_RGBA(150, 155, 170, 255), DIM = OVL_RGBA(110, 115, 130, 255),
                    AMBER = OVL_RGBA(245, 190, 90, 255), ACCENT = OVL_RGBA(225, 60, 60, 255);
+#ifndef __PROSPERO__
     ovl_rect(0, 0, w, h, OVL_RGBA(0, 0, 0, 150));
     float px = w * 0.06f, py = h * 0.06f, pw = w * 0.88f, ph = h * 0.88f;
     box(px, py, pw, ph, s);
     ovl_text(px + 32 * s, py + 22 * s, 44 * s, WHITE, page == P_PICKS ? picks_title : ui_text("Settings"));
+#endif
     char banner[600] = "";
     char status[512];
     net_status(status, sizeof status);
@@ -5037,10 +5498,18 @@ void menu_draw(float w, float h)
         const char *nl = strchr(status, '\n') + 1;
         snprintf(banner, sizeof banner, ui_text("Can't join: %.*s (Online > Now)"), (int)strcspn(nl, "\n"), nl);
     }
+#ifdef __PROSPERO__
+    else if (restart_pending || menu_cross_saved() != ps5_cross_select())
+        snprintf(banner, sizeof banner, "Close and reopen from PS5 Home to apply changes.");
+#else
     else if (restart_pending)
         snprintf(banner, sizeof banner, ui_text("Some changes take effect when the game starts again: Game > Restart the game."));
+#endif
     char t[640];
     int have_toast = toast_now(t, sizeof t);
+#ifdef __PROSPERO__
+    settings_ps5(w, h, have_toast ? t : banner);
+#else
     if (have_toast)
         ovl_text(px + 300 * s, py + 34 * s, 24 * s, WHITE, t); /* (a message, in the menu: here) */
     else if (banner[0])
@@ -5220,6 +5689,7 @@ void menu_draw(float w, float h)
              : page == P_ASSIGN ? "A on a controller: its player (not on Back)   B/Backspace or A on Back: done   Esc: close"
              : page == P_STICKS || page == P_RUMBLE || page == P_CUSTOM || page == P_CTRLS ? "Up/Down: choose   Left/Right: change   A/Enter: select   B/Backspace: back   Esc: close"
                                 : "Up/Down: choose   Left/Right: change   A/Enter: select   L/R, Q/E or Tab: page   B/Esc: close"));
+#endif
     /* on top: a question, the text being typed, or a control being waited for */
     if (confirm)
     {
@@ -5237,6 +5707,9 @@ void menu_draw(float w, float h)
                          : confirm == R_RUMBLE_RESET ? "Rumble goes back on, at this controller's default strength."
                          : confirm == R_KEYS_RESET   ? "Every keyboard key goes back to its default."
                                                      : "This controller's face buttons, buttons, sticks, rumble, D-pad and triggers go back to the defaults.";
+#ifdef __PROSPERO__
+        ps5_settings_confirm(ui_text(q), ui_text(q2));
+#else
         float want = text_w(q2, 26 * s) + 72 * s; /* (as wide as the line, or the picture, then wrapped) */
         if (want > bw)
             bw = want < w - 40 * s ? want : w - 40 * s;
@@ -5251,6 +5724,7 @@ void menu_draw(float w, float h)
         ovl_text(bx + 36 * s, by + 84 * s, 26 * s, GREY, wrapped2);
         mouse_button(bx + 24 * s, by + 128 * s + extra, text_w("A / Enter: yes", 26 * s) + 24 * s, 50 * s, 26 * s, s, HIT_YES, AMBER, "A / Enter: yes");
         mouse_button(bx + 300 * s, by + 128 * s + extra, text_w("B / Esc: no", 26 * s) + 24 * s, 50 * s, 26 * s, s, HIT_NO, AMBER, "B / Esc: no");
+#endif
     }
     else if (cal_open)
     { /* a stick's edge as 16 marks, lit where it has been pushed all the way, and the stick as it is now */
@@ -5307,7 +5781,14 @@ void menu_draw(float w, float h)
                 ovl_rect(cx, gy + r * cs, cw, cs - 6 * s, on ? OVL_RGBA(225, 60, 60, 255) : OVL_RGBA(40, 45, 62, 255));
                 ovl_text(cx + (cw - text_w(cell, 30 * s)) / 2, gy + r * cs + 10 * s, 30 * s, WHITE, cell);
             }
+#ifdef __PROSPERO__
+        char instructions[128];
+        snprintf(instructions, sizeof instructions, "%s  Type    %s  Delete    Options  Done    L1  Cancel",
+                 ps5_confirm_name(), ps5_back_name());
+        ovl_text(bx + 36 * s, by + bh - 52 * s, 22 * s, DIM, instructions);
+#else
         ovl_text(bx + 36 * s, by + bh - 52 * s, 22 * s, DIM, ui_text("Type, then Enter (Esc: cancel). Pad: A types, B deletes, + done, L cancels."));
+#endif
     }
     else if (capture_key >= 0)
     {
@@ -5328,12 +5809,20 @@ void menu_draw(float w, float h)
         modal_box(w, h, bx, by, bw, bh, s);
         char t[480];
         PadInfo *pad = pad_slot >= 0 ? &pads[pad_slot] : NULL;
+#ifdef __PROSPERO__
+        snprintf(t, sizeof t, "Press the new control for %s", ps5_control_label(capture_button));
+#else
         snprintf(t, sizeof t, ui_text("Press the control for %s"), pad_button_name(capture_button));
+#endif
         ovl_text(bx + 36 * s, by + 34 * s, 34 * s, WHITE, t);
         snprintf(t, sizeof t, "on %.60s", pad ? pad->name : "the controller");
         ovl_text(bx + 36 * s, by + 84 * s, 26 * s, GREY, t);
         ULONGLONG now = GetTickCount64();
+#ifdef __PROSPERO__
+        snprintf(t, sizeof t, "Wait %d s to cancel", capture_until > now ? (int)((capture_until - now + 999) / 1000) : 0);
+#else
         snprintf(t, sizeof t, ui_text("Esc: cancel   (%d s)"), capture_until > now ? (int)((capture_until - now + 999) / 1000) : 0);
+#endif
         ovl_text(bx + 36 * s, by + 140 * s, 26 * s, AMBER, t);
     }
 }

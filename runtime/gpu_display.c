@@ -44,12 +44,21 @@
 
 #include "config_folder.h"
 #include "display.h"
+#ifdef __PROSPERO__
+#include "ps5/prompt_controls.h"
+static int menu_cross;
+#endif
 #include "gpu_menu.h"
 #include "host.h"
 #include "testrun.h"
+#ifdef __PROSPERO__
+#include "ps5/frame_profile.h"
+#endif
 #include <wchar.h>
 #ifndef __APPLE__
+#if !defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
 #include <dxgi.h>
+#endif
 #endif
 #ifdef _WIN32
 #include "monitor_rate.h"
@@ -151,10 +160,15 @@ static const char DEFAULT_INI[] =
     "low_latency = 1\n"
     "; hide_cursor = 1: hide the mouse pointer over the game after 2 seconds without moving it.\n"
     "hide_cursor = 1\n"
+#ifdef __PROSPERO__
+    "; Set overlay to 1 to show OpenSmash frame times in the corner.\n"
+    "overlay = 0\n"
+#else
     "; overlay = 1: show the frame rate in the corner from the start (F1 shows or hides it while playing). 0 (SmashMP):\n"
     ";   hidden at the start - a handheld has no F1 to hide it.\n"
     ";   2: with the details that F2 adds.\n"
     "overlay = 0\n"
+#endif
     "; volume = 0-100: the game's whole sound, over its own sound settings (0 is silent). The settings menu changes it while playing.\n"
     "volume = 100\n"
     "; ui_language: auto follows the system UI language; en and zh-CN are supplied (locales/ adds more).\n"
@@ -353,6 +367,9 @@ static BOOL CALLBACK load_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         else if (!_stricmp(key, "timer")) parse_timer(value, path);
         else if (!_stricmp(key, "volume")) {}   /* (the master volume: ipc_audio.c's audio_master_volume reads it) */
         else if (!_stricmp(key, "language")) {}   /* (the game's language: hle_env.c reads it) */
+#ifdef __PROSPERO__
+        else if (!_stricmp(key, "ps5_cross_select")) menu_cross = !strcmp(value, "1");
+#endif
         else if (!_stricmp(key, "experimental_ultrawide_online")) cfg.uw_online = atoi(value) != 0;
         else fprintf(stderr, "[display] %s: unknown setting '%s'\n", path, key);
     }
@@ -396,6 +413,10 @@ static void load(void) {
     InitOnceExecuteOnce(&once, load_once, NULL, NULL);
 }
 
+#ifdef __PROSPERO__
+/* Input and shared fonts latch the same value for the whole run. */
+int ps5_cross_select(void) { load(); return menu_cross; }
+#endif
 int display_latency(void) { load(); return cfg.latency; }
 int display_low_latency(void) { load(); return cfg.low_latency; }
 /* run-ahead's frames (display.ini; hle_rb_core.c reads it at each fight frame, SSBU_RUNAHEAD over it) */
@@ -1273,6 +1294,14 @@ void display_wait_tick(void) {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     long long period = freq.QuadPart / rate;
+#ifdef __PROSPERO__
+    /* A missed deadline is already due. Do not restart the timer here and
+     * then wait another full refresh. Keep any requested netplay stretch. */
+    if (ps5_tick_overdue(now.QuadPart, base.QuadPart + (ticks + 1) * freq.QuadPart / rate, period)) {
+        base.QuadPart = now.QuadPart - period;
+        ticks = 0;
+    }
+#else
     /* (late by two refreshes: skip, don't burst. With the renderer presenting in sync (display_present_sync) a present that
      * waited for the monitor is what made it late: the clock starts again from here at once, so it neither sends refreshes
      * back to back nor stays behind - rollback's time sync below, which moves the clock later, then still slows the game) */
@@ -1280,6 +1309,7 @@ void display_wait_tick(void) {
         base = now;
         ticks = 0;
     }
+#endif
     ticks++;
     {   LONG64 st = InterlockedExchange64(&tick_stretch_us, 0);   /* (rollback's time sync: this refresh and the next ones later) */
         if (st > 0) base.QuadPart += st * freq.QuadPart / 1000000;
@@ -1297,6 +1327,14 @@ void display_wait_tick(void) {
         }
         YieldProcessor();
     }
+#ifdef __PROSPERO__
+    /* An oversleep also consumes a tick. Start the next period at the
+     * actual wake-up, without firing several updates back-to-back. */
+    if (ps5_tick_overdue(now.QuadPart, due, period)) {
+        base = now;
+        ticks = 0;
+    }
+#endif
 }
 
 /* ---- SSBU_SPEED (test runs: docs/TESTING-RUNS.md) ---------------------------------------- */

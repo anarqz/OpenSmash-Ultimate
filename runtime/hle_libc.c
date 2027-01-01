@@ -7,6 +7,25 @@
  * and no surprise where it isn't. */
 #include "host.h"
 
+#ifdef __PROSPERO__   /* (a zero-length call may name an address the guest never mapped: nothing is touched) */
+HLE(memmove) {
+    if (c->x[2]) memmove(G2W(c->x[0], (size_t)c->x[2]), P(const void, c->x[1]), (size_t)c->x[2]);
+}
+HLE(memcpy) { hle_memmove(c); }
+HLE(memset) {
+    if (c->x[2]) memset(G2W(c->x[0], (size_t)c->x[2]), (int)(u8)c->x[1], (size_t)c->x[2]);
+}
+HLE(memcmp) {
+    c->x[0] = c->x[2] ? (u64)(i64)memcmp(P(const void, c->x[0]), P(const void, c->x[1]), (size_t)c->x[2]) : 0;
+}
+HLE(memchr) {
+    const void *p = c->x[2] ? memchr(P(const void, c->x[0]), (int)(u8)c->x[1], (size_t)c->x[2]) : NULL;
+    c->x[0] = p ? H2G(p) : 0;
+}
+HLE(strncmp) {
+    c->x[0] = c->x[2] ? (u64)(i64)strncmp(P(const char, c->x[0]), P(const char, c->x[1]), (size_t)c->x[2]) : 0;
+}
+#else
 HLE(memcpy) { memmove(G2W(c->x[0], (size_t)c->x[2]), P(const void, c->x[1]), (size_t)c->x[2]); }
 HLE(memmove) { memmove(G2W(c->x[0], (size_t)c->x[2]), P(const void, c->x[1]), (size_t)c->x[2]); }
 HLE(memset) { memset(G2W(c->x[0], (size_t)c->x[2]), (int)(u8)c->x[1], (size_t)c->x[2]); }
@@ -15,9 +34,10 @@ HLE(memchr) {
     const void *p = memchr(P(const void, c->x[0]), (int)(u8)c->x[1], (size_t)c->x[2]);
     c->x[0] = p ? H2G(p) : 0;
 }
+HLE(strncmp) { c->x[0] = (u64)(i64)strncmp(P(const char, c->x[0]), P(const char, c->x[1]), (size_t)c->x[2]); }
+#endif
 HLE(strlen) { c->x[0] = strlen(P(const char, c->x[0])); }
 HLE(strcmp) { c->x[0] = (u64)(i64)strcmp(P(const char, c->x[0]), P(const char, c->x[1])); }
-HLE(strncmp) { c->x[0] = (u64)(i64)strncmp(P(const char, c->x[0]), P(const char, c->x[1]), (size_t)c->x[2]); }
 HLE(strchr) {
     const char *p = strchr(P(const char, c->x[0]), (int)(u8)c->x[1]);
     c->x[0] = p ? H2G(p) : 0;

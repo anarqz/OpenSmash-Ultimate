@@ -12,8 +12,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
+#ifndef __PROSPERO__
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#endif
 
 #include "gpu_overlay.h"
 #include "gpu_menu.h"
@@ -29,12 +31,20 @@
 #define TEXT_H 24
 #define COLS UI_FONT_COLS
 #define ATLAS_W (CELL_W * COLS)
+#ifdef __PROSPERO__   /* (the mod browser's letters below the rest: tools/ps5/mod_font.py) */
+#define BASE_H (CELL_H * UI_FONT_ROWS)
+#include "mod_font.h"
+#define ATLAS_H (BASE_H + 6 * 54)
+_Static_assert(ATLAS_W == 1536, "check mod_font.py layout");
+#else
 #define ATLAS_H (CELL_H * UI_FONT_ROWS)      /* ' '..'~', then the solid cell (127) */
+#endif
 #define MAX_QUADS 8192
 #define HISTORY 240
 
 typedef struct Vertex { float x, y, u, v; unsigned color; } Vertex;
 
+#ifndef __PROSPERO__
 static ID3D11VertexShader *vs;
 static ID3D11PixelShader *ps, *ips;   /* (ips: ovl_image's picture) */
 static ID3D11InputLayout *layout;
@@ -45,11 +55,13 @@ static ID3D11SamplerState *sampler;
 static ID3D11BlendState *blend;
 static ID3D11RasterizerState *raster;
 static int state;   /* 0 not yet, 1 ready, -1 failed */
+#endif
 
 static Vertex verts[MAX_QUADS * 6];
 static unsigned nverts;
 static const void *verts_out(void) { return verts; }
 
+#ifndef __PROSPERO__
 static const char HLSL[] =
     "cbuffer C : register(b0) { float2 inv_size; };\n"
     "struct I { float2 p : POSITION; float2 uv : TEXCOORD; float4 c : COLOR; };\n"
@@ -67,6 +79,7 @@ static ID3DBlob *compile(const char *entry, const char *target) {
     }
     return code;
 }
+#endif
 
 /* The glyphs: drawn white on black by GDI, kept as coverage in a one-channel texture. (Linux:
  * the same drawing, done at build time on Windows - tools/linux/make_overlay_font.c.) */
@@ -116,7 +129,12 @@ static int make_coverage(void) {
     const unsigned *px = bits;
     for (int i = 0; i < ATLAS_W * ATLAS_H; i++) coverage[i] = (unsigned char)(px[i] >> 16);   /* red */
 #else
+#ifdef __PROSPERO__
+    memcpy(coverage, overlay_font, ATLAS_W * BASE_H);
+    memcpy(coverage + ATLAS_W * BASE_H, mod_bitmap, sizeof mod_bitmap);
+#else
     memcpy(coverage, overlay_font, sizeof coverage);
+#endif
 #endif
     int solid = 127 - 32;   /* (filled away from its edges: scaled-down text samples next to its cell, and 'o' is above) */
     for (int y = 4; y < CELL_H - 4; y++) memset(coverage + (solid / COLS * CELL_H + y) * ATLAS_W + solid % COLS * CELL_W + 4, 255, CELL_W - 8);
@@ -133,6 +151,7 @@ static int make_coverage(void) {
     made = 1;
     return 1;
 }
+#ifndef __PROSPERO__
 static int make_atlas(ID3D11Device *dev) {
     if (!make_coverage()) return 0;
     D3D11_TEXTURE2D_DESC td = {ATLAS_W, ATLAS_H, 1, 1, DXGI_FORMAT_R8_UNORM, {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
@@ -177,6 +196,7 @@ static int init(ID3D11Device *dev) {
     ID3D11Device_CreateRasterizerState(dev, &rd, &raster);
     return vs && ps && layout && vbuf && cbuf && sampler && blend && raster && make_atlas(dev);
 }
+#endif
 
 /* ---- drawing ------------------------------------------------------------------------- */
 static void quad(float x, float y, float w, float h, int cell, unsigned color) {
@@ -191,6 +211,31 @@ static void quad(float x, float y, float w, float h, int cell, unsigned color) {
     nverts += 6;
 }
 static void rect(float x, float y, float w, float h, unsigned color) { quad(x, y, w, h, 127 - 32, color); }
+
+#ifdef __PROSPERO__
+/* Proportional body text and slanted headings in the same Vulkan draw as the
+ * rest of the UI. Non-ASCII uses the normal localized glyphs. */
+float ovl_mod_glyph(float x, float y, float px, unsigned color, int title, unsigned cp) {
+    if (cp < 32) return 0;
+    if (cp > 126) {
+        int cols = ui_columns(cp);
+        if (color && cols) quad(x,y,.6f*px*cols,1.2f*px,ui_font_cell(cp),color);
+        return .6f*px*cols;
+    }
+    int n = (title ? 96 : 0) + (int)cp-32;
+    float scale = px/36, advance = mod_advance[n]*scale/16;
+    if (!color || cp==' ' || nverts + 6 > MAX_QUADS * 6) return advance;
+    float u = (48*(n%32)+.5f)/ATLAS_W, v = (BASE_H+54*(n/32)+.5f)/ATLAS_H;
+    float u1 = u+47.f/ATLAS_W, v1 = v+53.f/ATLAS_H, slant = title ? px*.18f : 0;
+    x-=3*scale; y-=6*scale;
+    Vertex a={x+slant,y,u,v,color}, b={x+slant+47*scale,y,u1,v,color};
+    Vertex c={x,y+53*scale,u,v1,color}, d={x+47*scale,y+53*scale,u1,v1,color};
+    Vertex *o = &verts[nverts];
+    o[0]=a; o[1]=b; o[2]=c; o[3]=c; o[4]=b; o[5]=d;
+    nverts+=6;
+    return advance;
+}
+#endif
 
 /* ovl_image's picture and its parts asked for this frame (reset with the quads): one picture a frame; its parts under the
  * quads (v[0 .. under)) and over them (v[OVL_IMAGE_PARTS * 6 - over * 6 ..), kept apart until overlay_image */
@@ -512,10 +557,22 @@ static void fight_ping(float w, float h) {
     }
     if (fp.dlen) ping_text(x + sep, y - PING_CAP * size, size, o, PING_LIGHT, fp.delay);
 }
+#ifndef __PROSPERO__
 static void draw(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned x0, unsigned y0, unsigned w, unsigned h);
+#endif
 static double history[HISTORY];   /* milliseconds per frame, newest at [head - 1] */
 static unsigned head, filled;
 
+#ifdef __PROSPERO__
+void overlay_present_interval(unsigned long long ns) {
+    if (!ns) return;
+    history[head] = ns / 1e6;
+    head = (head + 1) % HISTORY;
+    if (filled < HISTORY) ++filled;
+}
+#endif
+
+#ifndef __PROSPERO__
 void overlay_present(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned x0, unsigned y0, unsigned w,
                      unsigned h, int show, const char *detail) {
     static LARGE_INTEGER freq, last;
@@ -543,11 +600,13 @@ void overlay_present(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTa
     if (msg) message_draw((float)w, (float)h);
     draw(dev, ctx, rtv, x0, y0, w, h);
 }
+#endif
 
 /* For another renderer (the Vulkan one, runtime/gpu_vk.c): the same frame-time bookkeeping and the same
  * quads as overlay_present, handed over instead of drawn. Returns the number of vertices (triangle list,
  * in the picture's pixels: x, y, atlas u, v, colour 0xAABBGGRR), 0 when nothing is to be drawn. */
 unsigned overlay_quads(unsigned w, unsigned h, int show, const char *detail, const OverlayVertex **verts) {
+#ifndef __PROSPERO__
     static LARGE_INTEGER freq, last;
     LARGE_INTEGER now;
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
@@ -558,6 +617,7 @@ unsigned overlay_quads(unsigned w, unsigned h, int show, const char *detail, con
         if (filled < HISTORY) filled++;
     }
     last = now;
+#endif
     int menu = menu_visible(), ping = !menu && badge_wanted(), fping = !menu && fight_ping_wanted(), srch = !menu && search_wanted(), msg = message[0] != 0;
     int tab = !menu && menu_tab_visible();   /* (the NEWS tab on the main menu: the badges stay) */
     *verts = (const OverlayVertex *)verts_out();
@@ -620,6 +680,7 @@ static void hud(const char *detail) {
 }
 
 /* ovl_image's texture: made again when the picture's version changes; 0 when there is none. */
+#ifndef __PROSPERO__
 static int image_ready(ID3D11Device *dev) {
     if (!img.n || !ips) return 0;
     if (img_srv && img_made == img.version) return 1;
@@ -680,3 +741,4 @@ static void draw(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTarget
     ID3D11DeviceContext_IASetInputLayout(ctx, NULL);
     ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &none_srv);
 }
+#endif

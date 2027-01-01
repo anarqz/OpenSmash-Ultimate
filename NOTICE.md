@@ -2,6 +2,10 @@
 
 [← README](README.md)
 
+## PS5 mod archive support
+
+The GameBanana installer uses the RAR and RAR5 readers from [libarchive 3.8.11](https://github.com/libarchive/libarchive/releases/tag/v3.8.11). The PS5 package includes the upstream distribution license and the individual reader and dependency notices in `licenses/libarchive.txt`. The [build helper](tools/ps5/launcher/rar_build.py) identifies the source archive and the compiled files.
+
 ## OpenSmash-Ultimate's own source
 
 OpenSmash-Ultimate is licensed under the GNU General Public License, version 3 or (at your option) any later version: **GPL-3.0-or-later**. [`LICENSE`](LICENSE) holds the license text. This covers both projects it brings together:
@@ -10,6 +14,32 @@ OpenSmash-Ultimate is licensed under the GNU General Public License, version 3 o
 - **ssbu-recomp**, in [`ssbu-recomp/`](ssbu-recomp/), was already GPL-3.0-or-later. [`ssbu-recomp/LICENSE`](ssbu-recomp/LICENSE) is the same text as [`LICENSE`](LICENSE).
 
 The separately identified third-party material below keeps its own license. The GPL covers this project's own source only: it gives no rights to Super Smash Bros. Ultimate, its files, or anything built from them.
+
+## SmashStation Ultimate for PS5
+
+The PS5 release includes the OpenSmash-Ultimate runtime, tools and selected sources used by this port. The upstream desktop and ssbu-recomp sections below preserve attribution for the larger upstream project. For source files outside this PS5 tree, see the [upstream source at the port revision](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/tree/c08daec2ac1f08edd6c269a596e217b4b369a790).
+
+- [Denkishi](https://github.com/Denkishi) maintains ssbu-recomp. [SNO2207](https://github.com/SNO2207) created WindowSmash. The [OpenSmash-Ultimate contributors](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/graphs/contributors) combined the two projects and maintain the upstream runtime and online services.
+- [GameBanana](https://gamebanana.com/games/6498) provides the mod catalog, images, submission metadata and downloads through its API. Individual authors retain their own mod credits and terms. The SSU release includes the browser. It downloads submissions only when the player requests them.
+- The [optional plugin installers](docs/PS5.md#plugin-builds-and-cross-platform-play) fetch Stage Config (ThatNintendoNerd), Param Hook (ultimate-research), Spicy Spirits (CSharpM7) and ImGui Smash (Coolsonickirby) from their projects on request. Each plugin retains its own credits and terms.
+- The [button font generator](tools/ps5/prompt_font.py) uses [FontTools](https://github.com/fonttools/fonttools) to turn original symbol outlines into `runtime/ps5/dualsense.ttf`. The player embeds the generated font and draws the [connection diagram](runtime/ps5/controller_help.h) from shapes. FontTools is only needed to regenerate the font.
+- The in-game overlay uses a glyph atlas built from DejaVu Sans Mono Bold. [Bitstream Vera license and DejaVu notice](tools/ps5/launcher/DejaVu.txt). [Pillow](https://github.com/python-pillow/Pillow) rasterizes fonts at build time. The Home art and setup backdrop were created for the PS5 port. [Artwork notes](tools/ps5/launcher/branding/Artwork.md)
+- SSU links HACL* SHA-2 for local verification and HACL* MD5 to compare downloads against the catalog checksum. The notices for both accompany the package. The two OpenSmash Vulkan pipeline lists carry state and lookup keys. Player-supplied data provides the actual shader programs.
+
+OpenSmash-Ultimate v0.6.0 provides the ARM64 decoder and lifter, generated-code ABI, SDK and game runtime, content preparation, texture decoding, and the upstream launcher artwork. SNO2207 developed WindowSmash. The upstream integration also credits the ssbu-recomp authors and contributors. The PS5 port adds the native setup screen, DualSense setup controls, large-file reader, revision checks, and the connection from OpenSmash's lifter to the console compiler. [OpenSmash-Ultimate v0.6.0](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/tree/v0.6.0)
+
+| Component | Contribution to the PS5 setup app |
+| --- | --- |
+| Mihawk, PS5 Vulkan Template | The PS5 player uses the template’s controller code from the PS5_Longshot kit to read signed-in players’ DualSense controllers and drive rumble. OpenSmash maps those inputs through its controller settings. [Controller license](tools/ps5/launcher/PS5-Controller-MIT.txt) |
+| BRPS64 | The port uses BRPS64's PS5 CPython build and compiler compatibility functions. Its Vulkan display-plane selection is adapted from BRPS64's display code. BRPS64 also provided the AudioOut format used by the OpenSmash mixer. [BRPS64 credits](https://github.com/geeohgeesus/BRPS64/blob/main/NOTICE.md) |
+| FFmpeg contributors | The setup app links the PS5 build of libavutil for AES when reading the player's update package. [FFmpeg libavutil](https://ffmpeg.org/libavutil.html) · [Component license](tools/ps5/launcher/FFmpeg-LGPL-2.1.txt) |
+| Igor Pavlov and the Zstandard contributors | The PS5 app uses the 7-Zip LZMA SDK to stream compressed game cards and Zstandard to read the game's resource table. [LZMA SDK sources and notice](third_party/lzma-sdk/README.md) · [Zstandard license](third_party/zstd/LICENSE) |
+| Khronos Group and the glslang contributors | OpenSmash's HLSL translator uses glslang 16.6.0 to compile Vulkan shaders. The PS5 build links the library compiled by BRPS64's console toolchain. Its notices ship in `licenses/glslang.txt`. [glslang](https://github.com/KhronosGroup/glslang) · [BRPS64 build script](https://github.com/geeohgeesus/BRPS64/blob/main/tools/build_console_glslang.py) |
+| Mario Kart World Pit Stop and LLVM | Adrià holds the MIT copyright for the compiler bridge. exploitizm and the Pit Stop contributors integrated the in-memory compiler on PS5. Clang and LLVM perform the native compilation. [Pit Stop compiler source](https://github.com/exploitizm/mkw-pit-stop/tree/e8981af888beb625ccd93f9aa3b579444aff2521/ps5build) · [MIT notice](tools/ps5/launcher/PIT-STOP-LICENSE.txt) |
+| PS5 toolchain, heap and display | Cloudiny packaged the PS5_Longshot build kit. The application startup and platform libraries come from the public PS5 SDK and Mihawk-99's PS5_Vulkan work, including native-app boilerplate credited to BlackBearReloaded. The SDK credits John Törnblom, ps5-payload-dev and PacBrew. The setup screen's VideoOut tiling follows SwanStationPS5 and the PS5_Vulkan platform kit. [PS5 kit](https://github.com/Cloudiny/dkb-ps5-recomp/releases/tag/ps5-kit-v1) · [PS5 Vulkan](https://github.com/mihawk-99/PS5_Vulkan) · [Public SDK](https://github.com/ps5-payload-dev/sdk) |
+| CPython, HACL* and Expat | CPython 3.12 embeds the upstream Python lifter. HACL* verifies executable segments using SHA-256. Expat reads the public update metadata through Python's XML parser. Each component's notice accompanies the application in `licenses/`. |
+| Vulkan device check | The private player test uses OpenSmash's Vulkan device check with RADV from Mihawk-99's PS5 Mesa port and the Khronos Vulkan headers. The driver and header notices accompany this build. [PS5 Mesa](https://github.com/mihawk-99/PS5_Mesa) · [Vulkan header notices](third_party/vulkan-headers/LICENSE.md) |
+| Launcher typography | The Anton Project Authors provide the heading font. The setup screen uses the open replacement fonts shipped by OpenSmash. Pillow rasterizes the interface and icon at build time. [Anton license](tools/ps5/fonts/Anton-OFL.txt) · [Font sources and licenses](third_party/fonts_open/README.md) |
 
 ## WindowSmash (repository root)
 

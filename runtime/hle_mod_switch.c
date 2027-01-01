@@ -23,6 +23,25 @@ extern char **environ;
 #include "host.h"
 #include "mod_switch.h"
 
+#ifdef __PROSPERO__
+#include "ps5/services.h"
+/* The PS5 mounts resource overlays through the embedded interpreter. It has
+ * neither a child python3 process nor the PC launcher's mods.json. */
+static int running, code_patches;
+void mods_start(const char *data_dir) {
+    (void)data_dir;
+    Ps5ModList list;
+    ps5_read_mods(&list);
+    running = list.running;
+    code_patches = mod_switch_code_patches(list.patches, running);
+    fprintf(stderr, "[mods] PS5: %d installed, %d selected, %d mounted, ARCropolis patches %s\n",
+            list.installed, list.enabled, running, code_patches ? "on" : "off");
+}
+int rt_code_patches_on(void) { return code_patches; }
+int mods_running_count(void) { return running; }
+/* No desktop native plug-in directories in a PS5 resource overlay. */
+int mods_enabled_names(char names[][128], int max) { (void)names; (void)max; return 0; }
+#else
 static char root[1024];          /* the port's folder (no slash at its end) */
 static int code_patches = -1;    /* rt_code_patches_on's, from mods_start */
 static int running = -1;         /* mods the game runs (dump/skyline/mods.txt) */
@@ -278,3 +297,4 @@ int mods_switch_state(char *msg, size_t n) {
     ReleaseSRWLockShared(&change_lock);
     return (int)change_state;
 }
+#endif

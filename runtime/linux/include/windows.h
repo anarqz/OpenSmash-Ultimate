@@ -140,8 +140,8 @@ static inline void ReleaseSRWLockShared(SRWLOCK *l) { pthread_rwlock_unlock(&l->
 static inline BOOLEAN TryAcquireSRWLockExclusive(SRWLOCK *l) { return pthread_rwlock_trywrlock(&l->l) == 0; }
 static inline BOOLEAN TryAcquireSRWLockShared(SRWLOCK *l) { return pthread_rwlock_tryrdlock(&l->l) == 0; }
 
-#ifdef __APPLE__
-/* Recursive, as on Windows. Darwin's mutex keeps its owner to itself, so the holder's thread id
+#if defined(__APPLE__) || defined(__PROSPERO__)
+/* Recursive, as on Windows. Darwin's mutex (and the PS5's) keeps its owner to itself, so the holder's thread id
  * (GetCurrentThreadId's, 0 when free) is noted here, with the depth of its recursion: read
  * only, by other threads, for freeze reports. */
 typedef struct CRITICAL_SECTION {
@@ -149,11 +149,17 @@ typedef struct CRITICAL_SECTION {
     volatile DWORD OwningThread;
     int depth;
 } CRITICAL_SECTION, *LPCRITICAL_SECTION;
+#ifdef __PROSPERO__
+#include <pthread_np.h>
+static inline DWORD rt_cs_thread_id(void) { return (DWORD)pthread_getthreadid_np(); }
+#else
+static inline DWORD rt_cs_thread_id(void) { return (DWORD)pthread_mach_thread_np(pthread_self()); }
+#endif
 void InitializeCriticalSection(CRITICAL_SECTION *cs);
 static inline BOOL InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs, DWORD spin) { (void)spin; InitializeCriticalSection(cs); return TRUE; }
 static inline void EnterCriticalSection(CRITICAL_SECTION *cs) {
     pthread_mutex_lock(&cs->m);
-    if (!cs->depth++) cs->OwningThread = (DWORD)pthread_mach_thread_np(pthread_self());
+    if (!cs->depth++) cs->OwningThread = rt_cs_thread_id();
 }
 static inline void LeaveCriticalSection(CRITICAL_SECTION *cs) {
     if (!--cs->depth) cs->OwningThread = 0;
@@ -161,7 +167,7 @@ static inline void LeaveCriticalSection(CRITICAL_SECTION *cs) {
 }
 static inline BOOL TryEnterCriticalSection(CRITICAL_SECTION *cs) {
     if (pthread_mutex_trylock(&cs->m)) return FALSE;
-    if (!cs->depth++) cs->OwningThread = (DWORD)pthread_mach_thread_np(pthread_self());
+    if (!cs->depth++) cs->OwningThread = rt_cs_thread_id();
     return TRUE;
 }
 static inline void DeleteCriticalSection(CRITICAL_SECTION *cs) { pthread_mutex_destroy(&cs->m); }
@@ -277,7 +283,20 @@ static inline MMRESULT timeBeginPeriod(UINT ms) { (void)ms; return 0; }
 static inline MMRESULT timeEndPeriod(UINT ms) { (void)ms; return 0; }
 static inline errno_t localtime_s(struct tm *out, const time_t *t) { return localtime_r(t, out) ? 0 : errno; }
 static inline errno_t gmtime_s(struct tm *out, const time_t *t) { return gmtime_r(t, out) ? 0 : errno; }
+#ifdef __PROSPERO__
+static inline errno_t _get_timezone(long *seconds_west) {
+    time_t now = time(NULL);
+    struct tm utc;
+    if (!gmtime_r(&now, &utc)) return errno;
+    utc.tm_isdst = 0;  /* _get_timezone reports standard time even during daylight saving. */
+    time_t local = mktime(&utc);
+    if (local == (time_t)-1) return EOVERFLOW;
+    *seconds_west = (long)difftime(local, now);
+    return 0;
+}
+#else
 static inline errno_t _get_timezone(long *seconds_west) { tzset(); *seconds_west = timezone; return 0; }   /* (standard time, as MSVC's) */
+#endif
 
 /* ---- memory ------------------------------------------------------------------------------- */
 #define MEM_COMMIT 0x00001000

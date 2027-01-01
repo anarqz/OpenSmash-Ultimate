@@ -1,5 +1,5 @@
-/* Audio output (audout:u), natively: WASAPI on Windows (waveOut where WASAPI cannot start), SDL
- * on Linux and macOS.
+/* Audio output (audout:u), natively: WASAPI on Windows (waveOut where WASAPI cannot start),
+ * AudioOut on PS5 and SDL on Linux and macOS.
  *
  * The game mixes its own sound and streams 48 kHz stereo 16-bit PCM through the SDK's
  * AudioOut interface: it keeps a few short buffers appended and mixes the next one when one is
@@ -40,6 +40,12 @@
 #include <mmsystem.h>   /* after windows.h */
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#elif defined(__PROSPERO__)
+#include <pthread.h>
+int sceAudioOutInit(void);
+int sceAudioOutOpen(int user, int type, int index, unsigned frames, unsigned rate, unsigned format);
+int sceAudioOutOutput(int port, const void *samples);
+int sceAudioOutClose(int port);
 #elif defined __APPLE__
 #include <SDL3/SDL.h>
 #else
@@ -371,6 +377,40 @@ static int start_output(void) {
     return ok;
 }
 
+#elif defined(__PROSPERO__)
+enum { Ps5Grain = 256 };
+
+static void *ps5_audio_thread(void *arg) {
+    int port = (int)(intptr_t)arg;
+    _Alignas(64) i16 samples[2][Ps5Grain * CHANNELS];
+    unsigned next = 0;
+    for (;;) {
+        feed((u8 *)samples[next], sizeof samples[next]);
+        int rc = sceAudioOutOutput(port, samples[next]);
+        if (rc < 0) {
+            fprintf(stderr, "[audio] PS5 output stopped (%#x), continuing on the audio clock\n", (unsigned)rc);
+            sceAudioOutClose(port);
+            null_thread(NULL);
+            return NULL;
+        }
+        next ^= 1;
+    }
+}
+
+static int start_output(void) {
+    const char *mode = getenv("SSBU_AUDIO");
+    if (mode && !_stricmp(mode, "none")) return 0;
+    sceAudioOutInit();  /* the launcher or an earlier subsystem may have initialized it */
+    int port = sceAudioOutOpen(0xff, 0, 0, Ps5Grain, RATE, 1);  /* system user, main output, S16 stereo */
+    if (port < 0) { fprintf(stderr, "[audio] PS5 main output open failed (%#x)\n", (unsigned)port); return 0; }
+    pthread_t thread;
+    int rc = pthread_create(&thread, NULL, ps5_audio_thread, (void *)(intptr_t)port);
+    if (rc) { sceAudioOutClose(port); return 0; }
+    pthread_detach(thread);
+    fprintf(stderr, "[audio] PS5 main output, %d Hz stereo, %d-sample periods\n", RATE, Ps5Grain);
+    return 1;
+}
+
 #else
 /* ---- SDL: its audio thread asks for what the device is about to play */
 static void SDLCALL sdl_feed(void *user, Uint8 *out, int len) {
@@ -501,6 +541,7 @@ static void open_device(void) {
     CloseHandle(thread);
     audio.output = start_output();
 #ifndef _WIN32
+#ifndef __PROSPERO__   /* (the PS5: no SDL device to wait for, AudioOut's main output is there or not) */
     if (!audio.output && null_clock_wanted()) {
         HANDLE null_t = CreateThread(NULL, 0, null_thread, NULL, 0, NULL);
         if (null_t) {
@@ -515,6 +556,7 @@ static void open_device(void) {
             }
         }
     }
+#endif
 #endif
     if (!audio.output) fprintf(stderr, "[audio] no audio device; sound is dropped\n");
 }

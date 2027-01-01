@@ -14,6 +14,7 @@ import marks
 import regcache
 import vcache
 from a64 import BASE, CONDS, M64, Unsupported, const, gpr_defs, reg, sx, ty, wr  # noqa: F401 (re-exported)
+from a64 import reads_link_offset
 from lift_simd import SimdMixin
 
 
@@ -322,6 +323,7 @@ class Lifter(SimdMixin):
         self.exact_callers = exact_callers or set()
         # and of the hookable functions: each is reached only through its slot (runtime/hookable.h)
         self.hookable = hookable or set()
+        self.outline = None      # optional PS5 stock-fighter size pass on lifted statements (tools/ps5/launcher/fighter_outline.py)
         self.patches = patches or {}   # offset -> [words] lifted in place of the instruction (recomp.CODE_PATCHES)
         self.entries = entries   # set of known function entry offsets
         self.tables = 0          # jump tables resolved
@@ -374,6 +376,7 @@ class Lifter(SimdMixin):
         self.sites = self.pads.get(start, [])
         self._pad_at = None   # (landing's index of self.sites: pad_at)
         self.leaders.update(lp & ~ANY_SP for _s, _e, lp in self.sites)   # entered from an exception
+        self.link_offsets, self.inline_data = self.literal_links(start)
         self.analyze_tables()
         reasons = Counter()
         body, falls = [], True
@@ -381,7 +384,12 @@ class Lifter(SimdMixin):
             self.i = i
             pc = start + i * 4
             try:
-                stmt, falls = self.insn(w, pc)
+                if pc in self.link_offsets:
+                    stmt, falls = f"X(30) = {const(self.base + pc + 4)}; {self.goto(pc + 8)}", False
+                elif pc in self.inline_data:
+                    stmt, falls = ";", False
+                else:
+                    stmt, falls = self.insn(w, pc)
                 if pc in here:   # the words before the last run first
                     stmt = " ".join([self.insn(x, pc)[0] for x in here[pc][:-1]] + [stmt])
                 if pc in switch:
@@ -404,6 +412,12 @@ class Lifter(SimdMixin):
             body.append((None, (f"{{ {FLAGS_OUT} TAIL({self.callee(self.fend)}) }}" if self.xfer else f"TAIL({self.callee(self.fend)})"), False))
         elif falls:
             body.append((None, f'rt_trap(c, {const(self.base + self.fend)}, "fell off the end of a function");', False))
+        if self.outline is not None and not (wrapper or self.xfer or switch or here or reasons
+                                             or start in self.hookable
+                                             or any(start <= o < self.fend for o in self.inline)):
+            code = self.outline.function(self, start, body)
+            if code is not None:
+                return code, reasons, self.callees
         if store_marks() and not here and not switch and not any(start <= o < self.fend for o in self.inline):   # (else each store for itself)
             body = plan_marks(self.words, body, self.leaders, {lp & ~ANY_SP for _s, _e, lp in self.sites}, start,
                               range(start, self.fend) if self.xfer or start in self.exact_callers else self.exact_sites)
@@ -490,6 +504,22 @@ class Lifter(SimdMixin):
         if self.xfer:
             return self.landing(ret, f"{{ u64 t_ = {reg(rn)}; {FLAGS_OUT} X(30) = {const(self.base +ret)}; rt_lookup(t_)(c); {FLAGS_IN} }}")
         return self.landing(ret, f"{{ u64 t_ = {reg(rn)}; X(30) = {const(self.base +ret)}; rt_lookup(t_)(c); }}")
+
+    def literal_links(self, start):
+        """({bl pc: literal}, literals) of the function's `bl .+8` that only puts the address of the word after it into LR
+        for an ldr [lr] / sxtw / add lr of its own (funcs.bl_targets: not a call): the bl becomes LR = that word's address and a
+        branch over it, and the word, data, is not lifted (unless a branch or an entry reaches it too)."""
+        links, data = {}, set()
+        if 0x94000002 not in self.words:
+            return links, data
+        from funcs import branch_target
+        for i, w in enumerate(self.words[:-4]):
+            if w == 0x94000002 and reads_link_offset(*self.words[i + 2:i + 5]) and start + 4 * i + 8 not in self.entries:
+                links[start + 4 * i] = start + 4 * i + 4
+        if links:
+            targets = {branch_target(w, start + 4 * i) for i, w in enumerate(self.words)}
+            data = set(links.values()).difference(targets, self.entries, self.inline)
+        return links, data
 
     def landing(self, ret, call):
         """A call an exception may unwind through into a landing pad of this function: the
@@ -842,9 +872,15 @@ class Lifter(SimdMixin):
         if not brs:
             return
         falls, preds = [True] * n, {}
+        link_offsets = getattr(self, "link_offsets", ())
+        inline_data = getattr(self, "inline_data", ())
         for i, w in enumerate(ws):
             t = None
-            if w & 0x7C000000 == 0x14000000:
+            if self.fstart + i * 4 in link_offsets:
+                falls[i], t = False, i + 2
+            elif self.fstart + i * 4 in inline_data:
+                falls[i] = False
+            elif w & 0x7C000000 == 0x14000000:
                 if not w >> 31:
                     falls[i], t = False, i + sx(w & 0x3FFFFFF, 26)
             elif w & 0x7E000000 == 0x34000000 or w & 0xFF000010 == 0x54000000:

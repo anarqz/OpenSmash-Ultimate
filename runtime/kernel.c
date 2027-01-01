@@ -18,6 +18,7 @@
 #include <stdlib.h>
 
 #include "host.h"
+#include "guest_info.h"
 #include "gpu.h"   /* (gpu_memory_unmapping) */
 #include "fp_mode.h"   /* (fp_look) */
 #include "kernel_watch.h"   /* (the write watch shared with the rollback ring) */
@@ -41,12 +42,23 @@ enum { R_OK = 0, R_TIMEOUT = 0xEA01, R_CANCELLED = 0xEC01, R_INVALID_HANDLE = 0x
        R_INVALID_CORE = 0xE201, R_INVALID_COMBINATION = 0xE801 };
 enum { GM_FREE = 0, GM_CODE = 3, GM_CODE_DATA = 4, GM_HEAP = 5, GM_STACK = 0xB, GM_TLS = 0xC, GM_INACCESSIBLE = 0x10 };
 enum { OBJ_FREE, OBJ_THREAD, OBJ_EVENT, OBJ_SESSION, OBJ_MEMORY };
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+#include "ps5/romfs.h"
+#include "ps5/worker_history.h"
+#include "ps5/load_tasks.h"
+#endif
 
 #define WAITERS 0x40000000u          /* "has waiters" bit of a userspace mutex word */
 #define CUR_THREAD 0xFFFF8000u
 #define CUR_PROCESS 0xFFFF8001u
+#ifdef __PROSPERO__
+/* At 16 MiB per worker, PS5 returned EAGAIN when starting game thread ten. */
+#define HOST_STACK (4ull << 20)
+#else
 #define HOST_STACK (256ull << 20)    /* guest call depth is host call depth */
+#endif
 #define MAIN_STACK (1u << 20)     /* from the program's metadata */
+#define MAIN_THREAD_PRIORITY 44
 #define CORES 0x7ull                        /* the cores an application may use (GetInfo 0) */
 #define PRIORITIES 0x0FFFFFFFF0000000ull    /* ... and its priorities, 28 to 59 (GetInfo 1) */
 
@@ -81,8 +93,20 @@ typedef struct KThread {
     struct KThread *next_dead;   /* (recycling) the next thread waiting for its host thread to end */
     volatile int rb_state;   /* (rollback, SSBU_RB) 1 while asleep in kwait: kernel_rb_census */
     u32 fp_odd;              /* (fp_look) (SSBU_FP_GUARD=0) its last floating point mode that was not the usual one */
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+    SsuWorkerHistory history;
+#endif
 } KThread;
 void fp_look(void *kthread, const char *where, u32 n);   /* (below, before rt_svc) */
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+
+/* A guest trap, like svcBreak, still runs on the owning worker. Never walk
+ * the scheduler's thread list or take its lock from the failure path. */
+void ps5_report_trap_worker(Cpu *c) {
+    KThread *me = c ? c->thread : NULL;
+    if (me) ssu_worker_report(&me->history, ps5_note);
+}
+#endif
 
 /* refs: handles open on it; waits: WaitSynchronization calls holding it; gen: how often its slot
  * was used, in the handle's upper bits (these three for recycling: see new_handle); first, last:
@@ -90,7 +114,7 @@ void fp_look(void *kthread, const char *where, u32 n);   /* (below, before rt_sv
 typedef struct KObject { int type, signaled; KThread *thread; void *session; u32 gen, refs, waits; KWaitNode *first, *last; } KObject;
 /* a WaitSynchronization's place in one object's queue (on the waiting thread's stack) */
 struct KWaitNode { KThread *thread; KObject *object; KWaitNode *prev, *next; u32 index; };
-typedef struct Region { u64 base, size; u32 state, perm; } Region;
+typedef GuestRegion Region;
 
 static CRITICAL_SECTION klock;
 /* The threads running or named by a handle (an exited one stays while its handle is open: it may
@@ -188,6 +212,11 @@ static u32 start_late(void);        /* (under the kernel's lock) */
 u32 kernel_rb_late(void) { return late_n; }
 double kernel_rb_main_wait_ms(void) { u64 t = rb_main_wait_since; return t ? (now_ns() - t) / 1e6 : 0; }
 static KWAIT_FRAME int kwait(KThread *me, u64 deadline) {
+#ifdef OPENSMASH_PS5_STARTUP
+    /* The private startup run can end while another guest is asleep. */
+    extern int boot_wait_task(KThread *, u64);
+    return boot_wait_task(me, deadline);
+#else
     if (rb_hold) { rb_park(me); return 1; }
     DWORD ms = INFINITE;
     if (deadline != ~0ull) {
@@ -226,6 +255,7 @@ static KWAIT_FRAME int kwait(KThread *me, u64 deadline) {
     if ((void *)me == rb_main_kthread) rb_main_wait_since = 0;
     if (rb_hold) rb_park(me);
     return 1;
+#endif
 }
 
 static void kwake(KThread *t) { t->wakes++; WakeConditionVariable(&t->woken); }
@@ -432,6 +462,38 @@ static KObject *object_of(Cpu *c, u32 handle, int type) {
     return i && objects[i].type == type ? &objects[i] : NULL;
 }
 
+static void close_legacy_handle(u32 handle, void (*close_session)(void *)) {
+    u32 k = handle - 0xA000;
+    if (k >= HANDLES) return;
+    if (objects[k].type == OBJ_SESSION) {
+        close_session(objects[k].session);
+        objects[k].session = NULL;
+        objects[k].type = OBJ_FREE;
+    } else if (objects[k].type == OBJ_EVENT || objects[k].type == OBJ_MEMORY) {
+        objects[k].type = OBJ_FREE;
+    }
+}
+
+static u32 current_guest_processor(const KThread *t) {
+    return core_masks ? (u32)__atomic_load_n(&t->processor, __ATOMIC_RELAXED) : 0;
+}
+
+/* GetThreadPriority, GetThreadCoreMask and GetThreadId all query an existing
+ * guest thread. The caller owns the kernel lock when threads are concurrent. */
+static void read_thread_info(Cpu *c, u32 number) {
+    u64 *x = c->x;
+    u32 handle = (u32)x[number == 0x0E ? 2 : 1];
+    KObject *obj = object_of(c, handle, OBJ_THREAD);
+    if (!obj) { x[0] = R_INVALID_HANDLE; return; }
+    const KThread *t = obj->thread;
+    x[0] = R_OK;
+    if (number == 0x0C) x[1] = (u32)t->priority;
+    else if (number == 0x0E) {
+        x[1] = (u32)t->core;
+        x[2] = core_masks ? t->mask : CORES;
+    } else x[1] = t->id;
+}
+
 static void drop_thread(KThread *t);
 
 /* Ended, and its host thread on its way out too (rollback: one parked at its end is not gone, see "late ends"). */
@@ -517,23 +579,7 @@ void kernel_add_region(u64 base, u64 size, u32 state, u32 perm) {
 }
 
 static void query_memory(u64 info, u64 addr) {
-    Region r = {0, 0, GM_FREE, 0};
-    u64 end = ASPACE_BASE + ASPACE_SIZE, prev = 0;
-    if (addr >= end) r = (Region){end, 0 - end, GM_INACCESSIBLE, 0};
-    else {
-        /* the first region ending above addr: the regions are sorted and apart, so their ends
-         * are in order too (thousands of them, and C++ exceptions ask tens of thousands of
-         * times a second - libunwind finds each frame's module through QueryMemory) */
-        u32 i = 0, hi = region_count;
-        while (i < hi) {
-            u32 mid = (i + hi) / 2;
-            if (regions[mid].base + regions[mid].size <= addr) i = mid + 1;
-            else hi = mid;
-        }
-        if (i) prev = regions[i - 1].base + regions[i - 1].size;
-        if (i < region_count && regions[i].base <= addr) r = regions[i];
-        else r = (Region){prev, (i < region_count ? regions[i].base : end) - prev, GM_FREE, 0};
-    }
+    Region r = guest_query_region(regions, region_count, addr);
     st64(info, r.base);
     st64(info + 8, r.size);
     st32(info + 16, r.state);
@@ -1250,11 +1296,41 @@ static u32 check_core_mask(i32 *core, u64 *mask) {
 
 static i32 processor_of(i32 core, u64 mask) { return core >= 0 ? core : __builtin_ctzll(mask); }
 
+/* SetThreadCoreMask(handle, ideal core, mask): with SSBU_CORE_MASKS kept, never given to the host thread (see "priorities and cores") */
+static u32 set_thread_core_mask(Cpu *cpu, u32 handle, i32 core, u64 mask) {
+    if (core_masks) {
+        u32 result = check_core_mask(&core, &mask);
+        if (result) return result;
+    }
+    KObject *object = object_of(cpu, handle, OBJ_THREAD);
+    if (!object) return recycle ? R_INVALID_HANDLE : R_OK;   /* (without recycling any handle, as before) */
+    if (!core_masks) return R_OK;
+
+    KThread *thread = object->thread;
+    if (core == -3) {   /* Keep the ideal core if the new mask includes it. */
+        core = thread->core;
+        if (core >= 0 && !(mask >> core & 1)) return R_INVALID_COMBINATION;
+    }
+    thread->core = core;
+    thread->mask = mask;
+    __atomic_store_n(&thread->processor, processor_of(core, mask), __ATOMIC_RELAXED);
+    return R_OK;
+}
+
 /* ---- threads --------------------------------------------------------------------- */
 static KThread *dropped;   /* (late starts) records of threads dropped by a load, for the next ones: never freed, a look at the table without the lock may still read one */
 static u32 dropped_n;
 u32 kernel_rb_dropped(void) { return dropped_n; }   /* (how many so far) */
-static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 core) {
+/* A thread's number, priority and cores (the PS5's startup test, tools/ps5/launcher/boot_thread.c, sets its first one's) */
+static void set_thread_identity(KThread *t, i32 priority, i32 core) {
+    t->priority = priority; t->core = core;
+    t->mask = (u32)core < 3 ? 1ull << core : CORES;   /* (any core without SSBU_CORE_MASKS) */
+    t->processor = (u32)core < 3 ? core : 0;
+    t->id = next_thread_id++;
+}
+
+/* A new guest thread's record. tlr: its thread-local region, 0 for one of the kernel's (boot_thread.c brings its own). */
+static KThread *register_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 core, u64 tlr) {
     if (nthreads >= thread_limit) {
         fprintf(stderr, "[kernel] %llu guest threads made, %u in the table, which holds %u\n", (unsigned long long)next_thread_id - 1, nthreads, thread_limit);
         rt_fatal("kernel: too many threads: this session has made %u, the most there is room for. Start the game again to go on", nthreads);
@@ -1263,6 +1339,7 @@ static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 
     Cpu *cpu = t ? t->cpu : NULL;
     if (t) { dropped = t->next_dead; memset(t, 0, sizeof *t); }
     else t = calloc(1, sizeof *t);
+    if (!t) rt_fatal("kernel: cannot allocate a thread");
     if (nthreads == thread_limit / 4 * 3)
         fprintf(stderr, "[kernel] %u guest threads made in this session: %u more and the game has to be started again\n", nthreads, thread_limit - nthreads);
     t->place = nthreads;
@@ -1271,10 +1348,8 @@ static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 
     nthreads++;
     if (nthreads > threads_most) threads_most = nthreads;
     InitializeConditionVariable(&t->woken);
-    t->entry = entry; t->arg = arg; t->stack_top = stack_top; t->priority = priority; t->core = core;
-    t->mask = (u32)core < 3 ? 1ull << core : CORES;   /* (any core without SSBU_CORE_MASKS) */
-    t->processor = (u32)core < 3 ? core : 0;
-    t->id = next_thread_id++;
+    t->entry = entry; t->arg = arg; t->stack_top = stack_top;
+    set_thread_identity(t, priority, core);
     {   /* (SSBU_RB_IO_TRACE=1, test aid: the guest threads made and ended, to name the one behind a rollback's "LOAD
          * refused: another number of guest threads than at the save"; hle_fs.c traces the files) */
         static int trace = -1;
@@ -1283,7 +1358,8 @@ static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 
                            (unsigned long long)entry, (int)priority, (int)core, (unsigned)nthreads);
     }
     if (recycle) reap();
-    if (nspare_tlrs) {
+    if (tlr) t->tlr = tlr;
+    else if (nspare_tlrs) {
         t->tlr = spare_tlrs[--nspare_tlrs];
         memset(G2W(t->tlr, 0x1000), 0, 0x1000);   /* (a new thread's starts zeroed) */
     } else {
@@ -1294,6 +1370,7 @@ static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 
         kernel_add_region(t->tlr, 0x1000, GM_TLS, 3);
     }
     t->cpu = cpu ? cpu : _aligned_malloc(sizeof *t->cpu, 64);
+    if (!t->cpu) rt_fatal("kernel: cannot allocate a thread context");
     memset(t->cpu, 0, sizeof *t->cpu);
     t->cpu->thread = t;
     t->cpu->tpidrro = t->tlr;
@@ -1301,6 +1378,10 @@ static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 
     t->cpu->x[0] = arg;
     t->handle = new_handle(OBJ_THREAD, t);
     return t;
+}
+
+static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 core) {
+    return register_thread(entry, arg, stack_top, priority, core, 0);
 }
 
 /* SSBU_THREAD_TEST=<n> (a test aid, off by default): when the game starts its first thread, n guest threads that do nothing
@@ -1499,7 +1580,7 @@ Cpu *kernel_main_thread(u32 *handle) {
     commit(top - MAIN_STACK, MAIN_STACK, "the main stack");
     EnterCriticalSection(&klock);
     kernel_add_region(top - MAIN_STACK, MAIN_STACK, GM_STACK, 3);
-    KThread *t = new_thread(0, 0, top, 44, 0);
+    KThread *t = new_thread(0, 0, top, MAIN_THREAD_PRIORITY, 0);
     t->started = 1;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->host, 0, FALSE, DUPLICATE_SAME_ACCESS);
     LeaveCriticalSection(&klock);
@@ -1523,6 +1604,13 @@ static void mutex_release(u64 addr) {
     kwake(next);
 }
 
+static void arbitrate_lock(KThread *me, u32 owner, u64 address, u32 tag) {
+    if (ld32(address) != (owner | WAITERS)) return;
+    me->mutex_tag = tag;
+    enqueue(me, WAIT_MUTEX, address);
+    while (me->wait == WAIT_MUTEX) kwait(me, ~0ull);
+}
+
 /* Give `t` the mutex if it is free (1), otherwise queue it behind the current owner (0). */
 static int mutex_acquire_or_queue(KThread *t, u64 addr, u32 tag) {
     for (;;) {
@@ -1543,37 +1631,10 @@ static u32 get_info(Cpu *c, u32 id, u64 sub, u64 *out) {
     u64 image = 0;
     for (u32 i = 0; i < region_count; i++)
         if (regions[i].state == GM_CODE || regions[i].state == GM_CODE_DATA) image += regions[i].size;
-    switch (id) {
-    case 0: *out = 0x7; break;                          /* cores an application may use */
-    case 1: *out = 0x0FFFFFFFF0000000ull; break;        /* priorities 28..59 */
-    case 2: *out = ALIAS_BASE; break;
-    case 3: *out = ALIAS_SIZE; break;
-    case 4: *out = HEAP_BASE; break;
-    case 5: *out = HEAP_LIMIT; break;
-    case 6: case 21: *out = 0xCD500000ull; break;       /* memory an application gets on the console */
-    case 7: case 22: *out = image + heap_size; break;
-    case 8: *out = 0; break;                            /* no debugger */
-    case 11: {   /* entropy; with SSBU_FIXED_SEED a function of the seed (docs/TESTING-RUNS.md) */
-        static int fixed = -1;
-        static u64 seed;
-        if (fixed < 0) fixed = fixed_seed_parse(getenv("SSBU_FIXED_SEED"), &seed);
-        *out = fixed ? fixed_entropy(seed, sub) : 0x9E3779B97F4A7C15ull * (sub + 1) ^ now_ns();
-        break;
-    }
-    case 12: *out = ASPACE_BASE; break;
-    case 13: *out = ASPACE_SIZE; break;
-    case 14: *out = STACK_BASE; break;
-    case 15: *out = STACK_SIZE; break;
-    case 16: *out = 0x1000000; break;                   /* system resource size, from the program's metadata */
-    case 17: *out = 0; break;
-    case 18: *out = 0x01006A800016E000ull; break;       /* program id */
-    case 20: *out = 0; break;
-    case 23: *out = 1; break;                           /* is an application */
-    default:
+    u32 result = guest_get_info(id, sub, image + heap_size, now_ns, out);
+    if (result != R_OK)
         fprintf(stderr, "[kernel] svcGetInfo: unknown id %u (sub %llu)\n", id, sub);
-        return R_INVALID_ENUM;
-    }
-    return R_OK;
+    return result;
 }
 
 /* An object signalled ends the call (the first in the handles), otherwise a cancel, otherwise a
@@ -1711,6 +1772,12 @@ static void system_call(Cpu *c, u32 n) {
     KThread *me = c->thread;
     KObject *o;
     u64 *x = c->x;
+#if defined(__PROSPERO__) && defined(SSU_TEST_FIGHT_PROFILE)
+    if (n == 0x0b || n == 0x18 || n == 0x1a || n == 0x1c || n == 0x34) {
+        extern void ps5_battle_wait(int yield_request);
+        ps5_battle_wait(n == 0x0b && (i64)x[0] <= 0);
+    }
+#endif
     if (rt_trace) fprintf(stderr, "[svc %#04x] thread %llu x0=%#llx x1=%#llx x2=%#llx x3=%#llx\n", n, me->id, x[0], x[1], x[2], x[3]);
 
     void skyline_note_sleep(unsigned long long ns);
@@ -1733,7 +1800,7 @@ static void system_call(Cpu *c, u32 n) {
         } else SwitchToThread();
         return;
     case 0x10:                                           /* GetCurrentProcessorNumber (see "priorities and cores") */
-        x[0] = core_masks ? (u32)__atomic_load_n(&me->processor, __ATOMIC_RELAXED) : 0;
+        x[0] = current_guest_processor(me);
         return;
     case 0x1E: x[0] = rt_ticks(); return;                /* GetSystemTick */
     case 0x27:                                           /* OutputDebugString(ptr, len) */
@@ -1741,9 +1808,22 @@ static void system_call(Cpu *c, u32 n) {
         x[0] = R_OK;
         return;
     case 0x26:                                           /* Break(reason, address, size) */
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+        if (me) ssu_worker_report(&me->history, ps5_note);
+#endif
+#ifdef __PROSPERO__
+        if (x[2] == 4 && x[1]) {   /* the info is a failed result */
+            u32 code = ld32(x[1]);
+            rt_fatal("the guest aborted on result %#x (module %u, description %u), guest thread %llu, priority %d, caller %#llx",
+                     code, code & 0x1FF, (code >> 9) & 0x1FFF, me ? me->id : 0, me ? me->priority : 0, x[30]);
+        }
+        rt_fatal("the guest called svcBreak (reason %#llx, size %#llx), guest thread %llu, priority %d, caller %#llx",
+                 x[0], x[2], me ? me->id : 0, me ? me->priority : 0, x[30]);
+#else
         if (x[2] == 4 && x[1])   /* the info is a failed result */
             rt_fatal("the guest aborted on result %#x (module %u, description %u)", ld32(x[1]), ld32(x[1]) & 0x1FF, (ld32(x[1]) >> 9) & 0x1FFF);
         rt_fatal("the guest called svcBreak (reason %#llx, info %#llx, size %#llx)", x[0], x[1], x[2]);
+#endif
 #ifdef __APPLE__   /* (not exit(): atexit handlers and C++ destructors under the threads still running - Metal's, AppKit's - can crash on the way out) */
     case 0x07: fprintf(stderr, "guest process exited\n"); kernel_thread_line("end"); perf_session_clean_exit(); rt_upnp_remove(); ExitProcess(0);
 #else
@@ -1839,9 +1919,8 @@ static void system_call(Cpu *c, u32 n) {
         else start_host(o->thread);
         x[0] = R_OK;
         break;
-    case 0x0C:     /* GetThreadPriority(handle) -> priority */
-        if (!(o = object_of(c, (u32)x[1], OBJ_THREAD))) { x[0] = R_INVALID_HANDLE; break; }
-        x[0] = R_OK; x[1] = (u32)o->thread->priority;
+    case 0x0C: case 0x0E: case 0x25:   /* GetThreadPriority(handle) -> priority; GetThreadCoreMask(handle) -> ideal core, mask; GetThreadId(handle) -> id */
+        read_thread_info(c, n);
         break;
     case 0x0D:     /* SetThreadPriority(handle, priority): the host's follows as the thread leaves its system call */
         if (core_masks && !valid_priority((i32)x[1])) { x[0] = R_INVALID_PRIORITY; break; }
@@ -1850,28 +1929,9 @@ static void system_call(Cpu *c, u32 n) {
         requeue(o->thread);
         x[0] = R_OK;
         break;
-    case 0x0E:     /* GetThreadCoreMask(handle) -> ideal core, mask */
-        if (!(o = object_of(c, (u32)x[2], OBJ_THREAD))) { x[0] = R_INVALID_HANDLE; break; }
-        x[0] = R_OK; x[1] = (u32)o->thread->core; x[2] = core_masks ? o->thread->mask : CORES;
+    case 0x0F:     /* SetThreadCoreMask(handle, ideal core, mask) */
+        x[0] = set_thread_core_mask(c, (u32)x[0], (i32)x[1], x[2]);
         break;
-    case 0x0F: {   /* SetThreadCoreMask(handle, ideal core, mask): with SSBU_CORE_MASKS kept, never given to the host thread (see "priorities and cores") */
-        i32 core = (i32)x[1];
-        u64 mask = x[2];
-        u32 r = core_masks ? check_core_mask(&core, &mask) : R_OK;
-        if (r) { x[0] = r; break; }
-        if (!(o = object_of(c, (u32)x[0], OBJ_THREAD))) { x[0] = recycle ? R_INVALID_HANDLE : R_OK; break; }   /* (without recycling any handle, as before) */
-        if (!core_masks) { x[0] = R_OK; break; }
-        KThread *t = o->thread;
-        if (core == -3) {   /* (a kept ideal core must be in the new mask) */
-            if (t->core >= 0 && !(mask >> t->core & 1)) { x[0] = R_INVALID_COMBINATION; break; }
-            core = t->core;
-        }
-        t->core = core;
-        t->mask = mask;
-        __atomic_store_n(&t->processor, processor_of(core, mask), __ATOMIC_RELAXED);
-        x[0] = R_OK;
-        break;
-    }
     case 0x11:     /* SignalEvent(handle) */
         if (!(o = object_of(c, (u32)x[0], OBJ_EVENT))) { x[0] = R_INVALID_HANDLE; break; }
         o->signaled = 1;
@@ -1885,9 +1945,7 @@ static void system_call(Cpu *c, u32 n) {
         break;
     case 0x16: {   /* CloseHandle(handle) */
         if (recycle) { x[0] = close_handle((u32)x[0]); break; }
-        u32 k = (u32)x[0] - 0xA000;
-        if (k < HANDLES && objects[k].type == OBJ_SESSION) { ipc_close(objects[k].session); objects[k].type = OBJ_FREE; }
-        if (k < HANDLES && (objects[k].type == OBJ_EVENT || objects[k].type == OBJ_MEMORY)) objects[k].type = OBJ_FREE;
+        close_legacy_handle((u32)x[0], ipc_close);
         x[0] = R_OK;   /* thread objects stay: their thread may still be running */
         break;
     }
@@ -1914,20 +1972,12 @@ static void system_call(Cpu *c, u32 n) {
         x[0] = R_OK;
         break;
     case 0x1A:     /* ArbitrateLock(owner handle, mutex address, own handle) */
-        if (ld32(x[1]) == ((u32)x[0] | WAITERS)) {
-            me->mutex_tag = (u32)x[2];
-            enqueue(me, WAIT_MUTEX, x[1]);
-            while (me->wait == WAIT_MUTEX) kwait(me, ~0ull);
-        }
+        arbitrate_lock(me, (u32)x[0], x[1], (u32)x[2]);
         x[0] = R_OK;
         break;
     case 0x1B: mutex_release(x[0]); x[0] = R_OK; break;  /* ArbitrateUnlock(mutex address) */
     case 0x1C: x[0] = wait_condition(c, x[0], x[1], (u32)x[2], (i64)x[3]); break;
     case 0x1D: signal_condition(x[0], (i32)x[1]); x[0] = R_OK; break;
-    case 0x25:     /* GetThreadId(handle) -> id */
-        if (!(o = object_of(c, (u32)x[1], OBJ_THREAD))) { x[0] = R_INVALID_HANDLE; break; }
-        x[0] = R_OK; x[1] = o->thread->id;
-        break;
     case 0x24: x[0] = R_OK; x[1] = 0x51; break;          /* GetProcessId */
     case 0x29: {   /* GetInfo(id, handle, sub id) -> value */
         u64 value = 0;
@@ -2020,6 +2070,14 @@ int fp_odd_text(char *out, size_t cap) {   /* (for a desync's report) how many t
                   fp_repair ? "put back each time (what was computed just before may have been computed with it)" : "left as it was", fp_odd_mode, (unsigned long long)fp_odd_id, fp_odd_where);
     return (int)n;
 }
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+/* (after a system call: a loading wait ends, and the worker's history notes it) */
+static void ps5_svc_done(Cpu *c, u32 n, unsigned *loading_wait) {
+    if (loading_wait) __atomic_sub_fetch(loading_wait, 1, __ATOMIC_RELAXED);
+    if (n != 0x1e && c->thread)
+        ssu_worker_record(&((KThread *)c->thread)->history, n, c->x[0]);
+}
+#endif
 void rt_svc(Cpu *c, u32 n) {
     fp_look(c->thread, "system call", n);
     int look = late_n && c->thread == rb_main_kthread;   /* ("late starts") */
@@ -2037,9 +2095,15 @@ void rt_svc(Cpu *c, u32 n) {
     int late = (n == 0x08 || n == 0x09) && kernel_rb_io_late && start_on != 0 && kernel_rb_io_late(c->thread, n == 0x09);
     if (late && n == 0x09) late_now = 1;
     int io = !late && (n == 0x08 || (n == 0x09 && start_on > 0)) && kernel_rb_io_enter ? kernel_rb_io_enter(c->thread, n == 0x08 ? "a guest thread made" : "a guest thread started") : 0;
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+    unsigned *loading_wait = ssu_setup_wait(n);
+#endif
     system_call(c, n);
     if (late) late_now = 0;
     if (look) late_call_ns = 0;
+#if defined(__PROSPERO__) && !defined(OPENSMASH_PS5_STARTUP)
+    ps5_svc_done(c, n, loading_wait);
+#endif
     if (io && kernel_rb_io_leave) kernel_rb_io_leave(io);
     if (host_priorities) follow_priority(c->thread);   /* (a priority changed during the call, its own or by another thread) */
     if (__builtin_expect(fp_test_mode != 0, 0)) fp_mode_set((fp_mode_get() & ~FP_MODE_MASK) | fp_test_mode);

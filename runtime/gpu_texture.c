@@ -195,28 +195,48 @@ static void texture_row(const u8 *src, u8 *out, u32 row, u32 y, u64 stride) {
 }
 
 /* Read level `level` of layer `layer` into linear rows (pitch = width in blocks * bytes). */
+#ifdef __PROSPERO__   /* (from a copy: a PS5 guest allocation may go while a texture is read, gpu_vk.c get_texture) */
+void texture_read_bytes(const TextureDesc *d, const u8 *src, u32 layer, u32 level, u8 *out) {
+#else
 void texture_read(const TextureDesc *d, u64 guest, u32 layer, u32 level, u8 *out) {
+#endif
     u32 w = DIV_UP(d->width >> level ? d->width >> level : 1, d->bw), h = DIV_UP(d->height >> level ? d->height >> level : 1, d->bh);
     u32 row = w * d->bytes;
     if (d->header_version == 2) {   /* pitch linear: one level */
+#ifndef __PROSPERO__
         const u8 *src = P(u8, guest);
+#endif
         for (u32 y = 0; y < h; y++) memcpy(out + (size_t)y * row, src + (size_t)y * d->pitch, row);
         return;
     }
+#ifdef __PROSPERO__
+    u64 base = texture_layer_size(d) * layer;
+#else
     u64 base = guest + texture_layer_size(d) * layer;
+#endif
     for (u32 l = 0; l < level; l++) {
         u32 lw = DIV_UP(d->width >> l ? d->width >> l : 1, d->bw), lh = DIV_UP(d->height >> l ? d->height >> l : 1, d->bh);
         base += level_size(lw * d->bytes, lh, level_block_height(lh, d->block_height));
     }
     u32 bh = level_block_height(h, d->block_height);
     u32 gobs_x = DIV_UP(row, 64), block_rows = 8u << bh;
+#ifdef __PROSPERO__
+    src += base;
+#else
     const u8 *src = P(u8, base);
+#endif
     for (u32 y = 0; y < h; y++) {
         u32 by = y / block_rows, yin = y % block_rows;
         u64 line = (u64)by * gobs_x * (512ull << bh) + (yin / 8) * 512ull;
         texture_row(src + line, out + (size_t)y * row, row, yin, 512ull << bh);
     }
 }
+
+#ifdef __PROSPERO__
+void texture_read(const TextureDesc *d, u64 guest, u32 layer, u32 level, u8 *out) {
+    texture_read_bytes(d, P(u8, guest), layer, level, out);
+}
+#endif
 
 /* 3D textures: GOBs stack (1 << block_height) high and (1 << block_depth) deep in a block;
  * blocks run across a row, rows of blocks fill a slab of block_depth slices. */
@@ -226,11 +246,17 @@ u64 texture_3d_size(const TextureDesc *d) {
     return row * DIV_UP(h, 8u << d->block_height) * DIV_UP(d->depth, 1u << d->block_depth);
 }
 
+#ifdef __PROSPERO__
+void texture_read_3d_bytes(const TextureDesc *d, const u8 *src, u8 *out) {
+#else
 void texture_read_3d(const TextureDesc *d, u64 guest, u8 *out) {
+#endif
     u32 w = DIV_UP(d->width, d->bw), h = DIV_UP(d->height, d->bh), rowb = w * d->bytes;
     u32 bh = d->block_height, bd = d->block_depth;
     u64 row = (u64)DIV_UP(rowb, 64) << (9 + bh + bd), slab = row * DIV_UP(h, 8u << bh);
+#ifndef __PROSPERO__
     const u8 *src = P(u8, guest);
+#endif
     for (u32 z = 0; z < d->depth; z++)
         for (u32 y = 0; y < h; y++) {
             u64 base = (z >> bd) * slab + ((u64)(z & ((1u << bd) - 1)) << (9 + bh)) + (u64)((y / 8) >> bh) * row +
@@ -238,3 +264,8 @@ void texture_read_3d(const TextureDesc *d, u64 guest, u8 *out) {
             texture_row(src + base, out + ((size_t)z * h + y) * rowb, rowb, y, 1ull << (9 + bh + bd));
         }
 }
+#ifdef __PROSPERO__
+void texture_read_3d(const TextureDesc *d, u64 guest, u8 *out) {
+    texture_read_3d_bytes(d, P(u8, guest), out);
+}
+#endif

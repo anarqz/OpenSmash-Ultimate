@@ -142,6 +142,8 @@ class RealRuntime(unittest.TestCase):
                     self.assertIn(h + ' {', (RUNTIME / own[name]).read_text(encoding='utf-8'))
                 else:
                     self.assertIn(h + ';', header)
+        # (the PS5's own, under __PROSPERO__, are the console's: its game is no library of its own - runtime/ps5)
+        header = re.sub(r'^#ifdef __PROSPERO__\n.*?^#endif\n', '', header, flags=re.M | re.S)
         declared = set(re.findall(r'^(?!static)(?:_Noreturn )?\w[\w ]*?[ *](rt_\w+)\([^;{]*\);', header, re.M))
         self.assertEqual(declared, set(CORE) - set(own))
 

@@ -84,6 +84,36 @@ Not a library: open fonts used in place of a firmware font that isn't there, tak
 (only renamed) from the suyu repository. [Its README](fonts_open/README.md) says which runtime
 reads them, and lists each file's source, checksum and licence.
 
+## PS5 archive readers
+
+The PS5 launcher reads compressed game cards with Igor Pavlov’s LZMA SDK 26.06. The selected C files are public domain. [Source and notices](lzma-sdk/README.md)
+
+The PS5 launcher uses the public Zstandard 1.5.7 header to read the version stored in the game resource archive. The console kit supplies the Zstandard library. [Upstream header](https://github.com/facebook/zstd/blob/f8745da6ff1ad1e7bab384bd1f9d742439278e99/lib/zstd.h) · [BSD license](zstd/LICENSE)
+
+## PS5 Infinity sign-in (optional)
+
+Used only by a PS5 build made with `build_launcher.py --infinity-lib` ([docs/PS5.md](../docs/PS5.md), "Playing on Infinity").
+
+- `infinity/infinity.h`: the Infinity SDK's C API, version 1, byte for byte from
+  `include/infinity.h` of infinity-sdk commit `93ffcdd` (MIT, `infinity/LICENSE`). SHA-256
+  `6dc7930720852326126146c89042dcea31bc4be39dbc299b518f6aee7548b057`. The library itself
+  (`libinfinity.a`) is not here: the SDK's `ps5/build.py` builds it into the launcher's build folder.
+  The header only ever grows at its end, so a newer library keeps working with this copy.
+- `infinity/parts/`: the SDK's ready-made account page, as MKWRecompMP's PS5 port uses it. The files are
+  byte for byte from `parts/` of the same commit `93ffcdd`, in its own layout, because `page.c` includes
+  `../include/infinity_page.h`. MIT, `infinity/parts/LICENSE`. SHA-256:
+  - `include/infinity_page.h` `20302fb2da67ee81f8a9b51fde3dd9f507cea0689c6cc3c67cab1626c7f9a9d6`
+  - `src/page.c` `1d60be889b6f2907650459d5b234ba7b7be243bdcb1ba4ddafe6a624a58b5284`
+  - `src/os.h` `c24cab37402466fe1fe52c33f50d42122a5c308f18dfd6cfd86842034a8613ee`
+  - `src/os_ps5.c` `a31ca1cd27b76668081451d6d8a57fa30bf83e57dc1d59ecbd9ec57ada168dd5`
+  - `src/qrcodegen.c` `7628f837d47b8003dc930da7ef1b7b0b68c03db6b68e374f2606725da4d7f67f`
+  - `src/qrcodegen.h` `b620fa9ffbfe53b0119a08008f4752a1f2ec28863df551404568664e9d1acf1d`
+  - `LICENSE` `3eb1b2fa7e667c6978981557411253c74ec9a62627eea93e87c3a78ec1d63203`
+
+  `qrcodegen.c` and `.h` are Project Nayuki's QR Code generator v1.8.0. They are MIT too, and the notice
+  is at the top of `qrcodegen.c`; the build copies it to `licenses/qrcodegen.txt`. The page's translations
+  (`parts/texts`) are not here: SSU's PS5 menus are in English, so the page uses its own English texts.
+
 ## Local changes
 
 - `opus/silk/x86/NSQ_del_dec_avx2.c`: `#ifdef _MSC_VER` became

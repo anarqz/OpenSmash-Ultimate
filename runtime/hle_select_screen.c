@@ -35,6 +35,41 @@
 #endif
 
 #include "host.h"
+#ifdef __PROSPERO__
+#include "gpu_menu.h"
+#include "ps5/roster.h"
+
+Ps5UnlockRoster ps5_unlock_roster;
+static int roster_requested;
+
+void ps5_request_roster_unlock(void) {
+    __atomic_store_n(&roster_requested, 1, __ATOMIC_RELEASE);
+}
+
+void ps5_update_roster(void) {
+    if (!__atomic_load_n(&roster_requested, __ATOMIC_ACQUIRE) ||
+        !__atomic_exchange_n(&roster_requested, 0, __ATOMIC_ACQ_REL)) return;
+    /* In 13.0.5 the save owner at main+0x5314508 holds the object passed to
+     * the game's section-table builder. Its first 0x5b4af8 bytes are the live
+     * system save. Resolve the owner each time a player requests the unlock. */
+    const size_t size = 0x5b4af8;
+    u64 owner, save, header, end;
+    if (!ps5_unlock_roster || !rt_module_main.build_id ||
+        _stricmp(rt_module_main.build_id, "21450C647B8C5940ED5B68218EA128FD3C5D597D") ||
+        !kernel_read64(rt_module_main.base + 0x5314508, &owner) || !owner ||
+        !kernel_read64(owner, &save) || !save || save > UINT64_MAX - size ||
+        !kernel_read64(save, &header) || header != (0x1bull << 32 | size) ||
+        !kernel_read64(save + size - 8, &end)) {
+        menu_toast("Open a game save before unlocking fighters.");
+        fprintf(stderr, "[roster] Active 13.0.5 save is not ready\n");
+        return;
+    }
+    int added = ps5_unlock_roster(G2W(save, size), size);
+    if (added < 0) menu_toast("Could not unlock fighters. See launch.log.");
+    else if (!added) menu_toast("All base fighters are already unlocked.");
+    else menu_toast("Base fighters unlocked. Open fighter select to see the full roster.");
+}
+#endif
 
 #define GRID        0x71019eb840ull   /* the select screen's grid */
 #define PANE_LOOKUP 0x7103776910ull   /* (layout, name format, index) -> [x8] {.., holder}: [holder] = the pane */
@@ -93,6 +128,15 @@ static void grid(Cpu *c) {
     u64 n = begin && end > begin ? (end - begin) / 8 : 0;
     u64 layout = holder && ld64(holder) && ld64(ld64(holder)) ? ld64(ld64(holder)) + 8 : 0;
     u32 tiles = layout ? layout_tiles(c, layout) : GAME_TILES;
+#ifdef __PROSPERO__
+    if (ss_log() && n && n <= MAX_TILES) {
+        fprintf(stderr, "[css] requested %llu roster entries:", (unsigned long long)n);
+        for (u32 i = 0; i < n; i++)
+            fprintf(stderr, " %llx", (unsigned long long)ld64(begin + 8ull * i));
+        fputc('\n', stderr);
+        fflush(stderr);
+    }
+#endif
     if (n > tiles) {   /* more fighters than the screen holds: the last ones are left out */
         static u64 warned;
         if (warned != n) {

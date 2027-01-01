@@ -101,11 +101,37 @@ def c_literals(source):
     return found | {''.join(parts)}
 
 
+PS5_ONLY = re.compile(r'#\s*(?:ifdef\s+__PROSPERO__|if\s+defined\s*\(?\s*__PROSPERO__\s*\)?(?:\s*&&.*)?)\s*(?:/[*/].*)?$')
+NOT_PS5 = re.compile(r'#\s*(?:ifndef\s+__PROSPERO__|if\s+!\s*defined\s*\(?\s*__PROSPERO__\s*\)?)\s*(?:/[*/].*)?$')
+
+
+def pc_source(source):
+    """source without its PS5-only lines (#ifdef __PROSPERO__ and the like, the #else of an #ifndef __PROSPERO__): the
+    PS5 player has its own words, in English, and the PC's catalog keeps to the PC's."""
+    kept, stack = [], []   # (each open #if: 'ps5', 'pc' or '')
+    for line in source.splitlines():
+        s = line.strip()
+        if s.startswith('#'):
+            word = s[1:].lstrip().split(None, 1)[0] if s[1:].strip() else ''
+            if word in ('if', 'ifdef', 'ifndef'):
+                stack.append('ps5' if PS5_ONLY.match(s) else 'pc' if NOT_PS5.match(s) else '')
+            elif word == 'else' and stack:
+                stack[-1] = {'ps5': 'pc', 'pc': 'ps5'}.get(stack[-1], '')
+            elif word == 'elif' and stack:
+                stack[-1] = 'ps5' if 'defined(__PROSPERO__)' in s.replace(' ', '') and '!' not in s else ''
+            elif word == 'endif' and stack:
+                stack.pop()
+        if 'ps5' not in stack:
+            kept.append(line)
+    return '\n'.join(kept)
+
+
 def runtime_literals(folder=None):
     found = set()
-    for path in sorted((folder or ROOT / 'runtime').rglob('*')):
-        if path.suffix in ('.c', '.h', '.m', '.mm', '.cpp') and path != OUTPUT:
-            found |= c_literals(path.read_text(encoding='utf-8', errors='replace'))
+    root = folder or ROOT / 'runtime'
+    for path in sorted(root.rglob('*')):
+        if path.suffix in ('.c', '.h', '.m', '.mm', '.cpp') and path != OUTPUT and 'ps5' not in path.relative_to(root).parts[:-1]:
+            found |= c_literals(pc_source(path.read_text(encoding='utf-8', errors='replace')))
     return found
 
 

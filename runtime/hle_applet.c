@@ -675,11 +675,28 @@ HLE(_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE) {
 }
 #endif
 
-/* The shop: unavailable offline. */
-HLE(_ZN2nn2ec19ShowShopProductListEPKNS0_5NsUidEiPKcRKNS_7account10UserHandleE) { c->x[0] = R_CANCELED; }
-HLE(_ZN2nn2ec22ShowShopProductDetailsENS0_5NsUidERKNS_7account10UserHandleE) { c->x[0] = R_CANCELED; }
-HLE(_ZN2nn2ec24ShowShopAddOnContentListENS_13ApplicationIdE) { c->x[0] = R_CANCELED; }
-HLE(_ZN2nn2ec24ShowShopAddOnContentListENS_13ApplicationIdERKNS_7account10UserHandleE) { c->x[0] = R_CANCELED; }
+/* Show the PS5 mod library over the game. Never report a purchase. */
+#ifdef __PROSPERO__
+#include "ps5/services.h"
+int gfx_present_again(void);
+#endif
+static u32 open_shop(void) {
+#ifdef __PROSPERO__
+    if (ps5_service_open("mods", 0)) {
+        /* Keep the shop applet open until the user exits it. Returning
+         * immediately lets the idle demo load stages behind the browser. */
+        watchdog_pause(1);
+        int frames = ps5_mod_pump(gfx_present_again);
+        watchdog_pause(0);
+        fprintf(stderr, "[mods] Shop dialog drew %d frames\n", frames);
+    }
+#endif
+    return R_CANCELED;
+}
+HLE(_ZN2nn2ec19ShowShopProductListEPKNS0_5NsUidEiPKcRKNS_7account10UserHandleE) { c->x[0] = open_shop(); }
+HLE(_ZN2nn2ec22ShowShopProductDetailsENS0_5NsUidERKNS_7account10UserHandleE) { c->x[0] = open_shop(); }
+HLE(_ZN2nn2ec24ShowShopAddOnContentListENS_13ApplicationIdE) { c->x[0] = open_shop(); }
+HLE(_ZN2nn2ec24ShowShopAddOnContentListENS_13ApplicationIdERKNS_7account10UserHandleE) { c->x[0] = open_shop(); }
 
 /* A friend's profile page. */
 HLE(_ZN2nn7friends18ShowUserDetailInfoERKNS_7account3UidERKNS1_23NetworkServiceAccountIdERKNS0_15InAppScreenNameESA_) { c->x[0] = 0; }

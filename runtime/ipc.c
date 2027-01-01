@@ -73,6 +73,7 @@ void ipc_rb_free(void *q) {
 
 IpcObject *ipc_new_object(const char *name, void (*handle)(IpcObject *, Ipc *), void *state) {
     IpcObject *o = calloc(1, sizeof *o);
+    if (!o) rt_fatal("ipc: cannot allocate service object %s", name);
     o->name = name;
     o->handle = handle;
     o->state = state;
@@ -132,18 +133,23 @@ void ipc_unknown(Ipc *ipc, IpcObject *self) {
 }
 
 /* ---- the service manager --------------------------------------------------------- */
-static void sm(IpcObject *self, Ipc *ipc) {
+static IpcObject *lookup_service(const char *name) {
+    IpcObject *service = service_vi(name);
+    if (!service) service = service_audio(name);
+    if (!service) service = service_mii(name);
+    if (!service) service = service_mm(name);
+    if (!service) service = service_opus(name);
+    return service;
+}
+
+static void dispatch_sm(IpcObject *self, Ipc *ipc, IpcObject *(*lookup)(const char *)) {
     switch (ipc->command) {
     case 0: return;   /* RegisterClient */
     case 1: {         /* GetServiceHandle(name: 8 characters) */
         char name[9] = {0};
         u64 raw = ipc_u64(ipc, 0);
         memcpy(name, &raw, 8);
-        IpcObject *s = service_vi(name);
-        if (!s) s = service_audio(name);
-        if (!s) s = service_mii(name);
-        if (!s) s = service_mm(name);
-        if (!s) s = service_opus(name);
+        IpcObject *s = lookup(name);
         if (!s) {
             fprintf(stderr, "[ipc] sm: service \"%s\" is not provided here\n", name);
             ipc->result = RESULT(21, 7);   /* not registered */
@@ -156,11 +162,19 @@ static void sm(IpcObject *self, Ipc *ipc) {
     ipc_unknown(ipc, self);
 }
 
-void *ipc_connect(const char *port) {
+static void sm(IpcObject *self, Ipc *ipc) { dispatch_sm(self, ipc, lookup_service); }
+
+static Session *open_manager(const char *port, void (*dispatch)(IpcObject *, Ipc *)) {
     if (strcmp(port, "sm:")) return NULL;
     Session *s = calloc(1, sizeof *s);
-    s->object = ipc_new_object("sm:", sm, NULL);
-    return listed(s);
+    if (!s) rt_fatal("ipc: cannot allocate a service-manager session");
+    s->object = ipc_new_object("sm:", dispatch, NULL);
+    return s;
+}
+
+void *ipc_connect(const char *port) {
+    Session *s = open_manager(port, sm);
+    return s ? listed(s) : NULL;
 }
 
 void ipc_close(void *session) { (void)session; }   /* objects may still be shared through domains */

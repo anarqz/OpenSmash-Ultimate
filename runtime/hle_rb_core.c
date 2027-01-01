@@ -31,7 +31,38 @@ int rb_lite_skip(Cpu *c, int group) { (void)c; (void)group; return 0; }
 int rb_vi_catchup(void) { return 0; }
 int rb_dequeue_pick(u64 freemask, int dflt) { (void)freemask; return dflt; }
 void rb_job_kick(Cpu *c, GuestFn *orig) { orig(c); }
+#ifdef __PROSPERO__
+#include "ps5/frame_profile.h"
+#ifdef SSU_TEST_FIGHT_PROFILE
+uint64_t ps5_battle_stack(struct Cpu *c) { return c->sp; }
+#ifdef SSU_TEST_BATTLE_JOBS
+/* Store a code offset, never a console address. 0xffffffff is a destination
+ * outside the three boot modules. Tag sdk/subsdk0 distinctly. */
+void ps5_time_job(Cpu *, GuestFn *, unsigned, uint32_t);
+void ssu_job_call(Cpu *c, u64 target, unsigned site, GuestFn *run) {
+    uint32_t label = UINT32_MAX;
+    if (target - rt_module_main.base < rt_module_main.text_size)
+        label = (uint32_t)(target - rt_module_main.base);
+    else if (target - rt_module_sdk.base < rt_module_sdk.text_size)
+        label = 0x80000000u | (uint32_t)(target - rt_module_sdk.base);
+    else if (target - rt_module_subsdk0.base < rt_module_subsdk0.text_size)
+        label = 0x40000000u | (uint32_t)(target - rt_module_subsdk0.base);
+    ps5_time_job(c, run, site, label);
+}
+#endif
+/* Same class key as the desktop task profiler. Never retain a guest object
+ * pointer. Unknown classes are grouped together and counted separately. */
+uint32_t ps5_battle_class(struct Cpu *c) {
+    u64 node = c->x[0], vt = node ? ld64(node) : 0;
+    u64 off = vt - rt_module_main.base;
+    return off < rt_module_main.image_size && off <= UINT32_MAX ? (uint32_t)off : 0;
+}
+#endif
+void rb_tree_node(Cpu *c, GuestFn *orig) { ps5_time_fight_work(PS5_BATTLE_TASKS, c, orig); }
+#endif
+#ifndef __PROSPERO__   /* (an #ifndef, not an #else: tests/test_frame_rate_platforms.py reads these stand-ins to the first #else) */
 void rb_tree_node(Cpu *c, GuestFn *orig) { orig(c); }
+#endif
 int rb_skipf(Cpu *c, int which) { (void)c; (void)which; return 0; }
 void rb_gc_step(Cpu *c, GuestFn *orig) { orig(c); }
 void rb_rand_draw(Cpu *c, GuestFn *orig, int which) { (void)which; orig(c); }

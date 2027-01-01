@@ -21,7 +21,6 @@ those need no keys.
 Key material is read from <dir>/prod.keys and <dir>/title.keys (and the tickets inside an NSP)
 and is never printed.
 """
-import argparse
 import bisect
 import os
 import struct
@@ -29,12 +28,24 @@ import sys
 import time
 import zlib
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # (nsz.py, under any Python: the installer's own keeps this folder out)
+if "__file__" in globals():   # (nsz.py, under any Python: the installer's own keeps this folder out; the PS5 launcher's are frozen)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from Cryptodome.Cipher import AES
+from partition_table import partition_files  # noqa: E402, F401 (re-exported)
 
-import aes_ctr  # noqa: E402
-import patient  # noqa: E402
+try:   # (the PS5 launcher's own module: its AES there, tools/ps5/launcher/console_aes.py)
+    import _opensmash_io  # noqa: F401
+except ImportError:
+    from Cryptodome.Cipher import AES
+    import aes_ctr  # noqa: E402
+    import patient  # noqa: E402
+    ctr_crypt = aes_ctr.crypt
+else:
+    from console_aes import AES
+
+    def ctr_crypt(key, counter, data):
+        """aes_ctr.crypt's AES-128-CTR, on the console's AES."""
+        return AES.new(key, AES.MODE_CTR, initial_value=int.from_bytes(counter, "big")).decrypt(data)
 
 MEDIA_UNIT = 0x200
 CONTENT_TYPES = {0: "Program", 1: "Meta", 2: "Control", 3: "Manual", 4: "Data", 5: "PublicData"}
@@ -110,7 +121,7 @@ class Section:
         length = (pad + size + 0xF) & ~0xF
         self.nca.f.seek(self.nca.base + aligned)
         iv = (ctr_hi or self.ctr_hi) + (aligned >> 4).to_bytes(8, "big")
-        return bytes(memoryview(aes_ctr.crypt(self.nca.body_key, iv, self.nca.f.read(length)))[pad:pad + size])
+        return bytes(memoryview(ctr_crypt(self.nca.body_key, iv, self.nca.f.read(length)))[pad:pad + size])
 
     def read(self, off, size):
         """Read from the section's payload (the PFS0 / RomFS image)."""
@@ -118,26 +129,27 @@ class Section:
 
 
 class Nca:
-    def __init__(self, path, keydir, offset=0, title_keys=None):
+    def __init__(self, path, keydir=None, offset=0, title_keys=None, *, stream=None, prod=None):
         """An NCA file, or one inside a container (an NSP) at `offset`; `title_keys` adds
         rights id -> encrypted title key pairs (the container's tickets) to title.keys."""
         self.path = path
         self.base = offset
         self.split = None
-        if os.path.exists(path + ".split"):   # (an .nsz's plain copy, split: tools/nsz.py)
+        if stream is None and os.path.exists(path + ".split"):   # (an .nsz's plain copy, split: tools/nsz.py)
             import nsz
             self.split = nsz.Split.of(path, offset)
-        self.f = open(path, "rb")
+        self.f = open(path, "rb") if stream is None else stream
         self.f.seek(offset)
-        prod = load_keys(os.path.join(keydir, "prod.keys"))
-        title = load_keys(os.path.join(keydir, "title.keys"))
+        if prod is None:
+            prod = load_keys(os.path.join(keydir, "prod.keys"))
+        title = load_keys(os.path.join(keydir, "title.keys")) if keydir is not None else {}
         title.update(title_keys or {})
-        if "header_key" not in prod:
-            raise SystemExit("prod.keys has no header_key")
         self.prod = prod
         raw = self.f.read(0xC00)
         # some dumps store the whole content already decrypted, header and sections alike
         self.plaintext = raw[0x200:0x204] == b"NCA3"
+        if not self.plaintext and "header_key" not in prod:
+            raise SystemExit("prod.keys has no header_key")
         hdr = raw if self.plaintext else xts_decrypt(prod["header_key"], raw)
         self.magic = hdr[0x200:0x204]
         if self.magic != b"NCA3":
@@ -205,25 +217,6 @@ def is_plain_romfs(path):
 
 
 # ---- containers: NSP (a PFS0 of NCAs, tickets and certificates), XCI (HFS0 partitions) ---------
-def partition_files(f, at, hfs):
-    """[(name, offset in the file, size)] of the PFS0 (0x18-byte entries) or HFS0 (0x40-byte
-    entries) partition at `at`; the data follows the header."""
-    f.seek(at)
-    head = f.read(0x10)
-    magic, esz = (b"HFS0", 0x40) if hfs else (b"PFS0", 0x18)
-    if head[:4] != magic:
-        raise SystemExit(f"{f.name}: no {magic.decode()} partition at byte {at:#x}")
-    count, strsz = struct.unpack_from("<II", head, 4)
-    table = f.read(count * esz + strsz)
-    strings = table[count * esz:]
-    base = at + 0x10 + count * esz + strsz
-    out = []
-    for i in range(count):
-        off, size, name_off = struct.unpack_from("<QQI", table, i * esz)
-        out.append((strings[name_off:strings.index(b"\0", name_off)].decode(), base + off, size))
-    return out
-
-
 def pfs0_files(path):
     """[(name, offset in the file, size)] of a PFS0 container such as an NSP."""
     with open(path, "rb") as f:
@@ -262,6 +255,15 @@ def container_files(path):
 
 # signature type -> where a ticket's body starts (the type, the signature, its padding)
 TICKET_SIG = {0x10000: 0x240, 0x10001: 0x140, 0x10002: 0x80, 0x10003: 0x240, 0x10004: 0x140, 0x10005: 0x80}
+
+
+def common_ticket(data):
+    if len(data) < 4:
+        return None
+    body = TICKET_SIG.get(struct.unpack_from("<I", data)[0])
+    if body is None or len(data) < body + 0x170 or data[body + 0x141] != 0:
+        return None
+    return data[body + 0x160:body + 0x170].hex(), data[body + 0x40:body + 0x50]
 
 
 def nsp_title_keys(path):
@@ -568,7 +570,7 @@ class CryptFile:
             rel = lo - nca
             pad = rel & 0xF
             iv = counter + ((rel - pad) >> 4).to_bytes(8, "big")
-            out[lo - at:hi - at] = memoryview(aes_ctr.crypt(key, iv, bytes(pad) + bytes(out[lo - at:hi - at])))[pad:]
+            out[lo - at:hi - at] = memoryview(ctr_crypt(key, iv, bytes(pad) + bytes(out[lo - at:hi - at])))[pad:]
         return data if out is None else bytes(out)
 
 
@@ -772,6 +774,27 @@ def plain_path(path):
     return path[4:] if path.startswith("\\\\?\\") else path
 
 
+def addon_record(cnmt):
+    """Return the owning application, add-on index, version and required application version."""
+    if len(cnmt) < 0x20:
+        raise ValueError("Truncated content metadata")
+    title, version, kind = struct.unpack_from("<QIB", cnmt)
+    if kind != 0x82:
+        return None
+    if len(cnmt) < 0x2c:
+        raise ValueError("Truncated add-on metadata")
+    owner, required = struct.unpack_from("<QI", cnmt, 0x20)
+    index = title - (owner + 0x1000)
+    if not 0 < index < 0x1000:
+        raise ValueError("Add-on title does not belong to its application")
+    return owner, index, version, required
+
+
+def addon_line(owner, index, version, required):
+    title = owner + 0x1000 + index
+    return f"{index} {title:016X} v{version >> 16} needs application v{required >> 16}\n"
+
+
 def aoc_cfg(root, keydir, out, app, merge=False):
     """Write "<index> <title id> ..." for each AddOnContent package of one application, from
     installed content (.nca files) and packages (.nsp and .xci files) anywhere under `root`.
@@ -921,6 +944,7 @@ def decrypt_nca(nca, out, chunk=64 << 20):
 
 
 def main():
+    import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["info", "exefs", "romfs-ls", "romfs-get", "romfs-cfg", "aoc-cfg", "decrypt"])
     ap.add_argument("nca")

@@ -20,6 +20,13 @@
 #include "host.h"
 #include "language.h"     /* (the save's text language) */
 #include "mod_refresh.h"
+#ifdef __PROSPERO__
+#include "ps5/skyline_order.h"   /* (ssu_skyline_active: the local original-plugin test) */
+#define SSU_SAVE_SESSION
+#endif
+#ifdef SSU_SAVE_SESSION
+#include "ps5/save_session.h"
+#endif
 
 #ifndef _WIN32   /* (the save journal's few calls Windows has no stand-in for in runtime/linux) */
 #include <fcntl.h>
@@ -51,10 +58,29 @@ typedef struct { u64 at, off; u32 src, pad; } RomLayer;
 #define LAYER_ZERO 0xFFFFFFFFu
 #define ROM_SOURCES 8
 
+#if defined(__PROSPERO__) || defined(OPENSMASH_POSIX_ROMFS)
+typedef int RomHandle;
+#ifdef __PROSPERO__
+int sceKernelOpen(const char *, int, unsigned);
+int sceKernelClose(int);
+int64_t sceKernelPread(int, void *, size_t, int64_t);
+#define rom_open_fd(path) sceKernelOpen(path, 0, 0)
+#define rom_close_fd(fd) sceKernelClose(fd)
+#define rom_read_fd(fd, buf, n, at) sceKernelPread(fd, buf, n, at)
+#else
+#define rom_open_fd(path) open(path, O_RDONLY)
+#define rom_close_fd(fd) close(fd)
+#define rom_read_fd(fd, buf, n, at) pread(fd, buf, n, at)
+#endif
+#else
+typedef HANDLE RomHandle;
+#define rom_close_fd(handle) CloseHandle(handle)
+#endif
+
 static struct {
-    HANDLE file;
+    RomHandle file;
     u64 base;           /* plain: where the RomFS image starts in the NCA */
-    HANDLE sources[ROM_SOURCES];   /* layered: the files the layers come from */
+    RomHandle sources[ROM_SOURCES];   /* layered: the files the layers come from */
     RomLayer *layers;
     u32 nlayers;
     u64 size;           /* layered: the image's size */
@@ -65,6 +91,46 @@ static struct {
 typedef struct { u32 parent, sibling, child_dir, child_file, hash, name_len; char name[]; } RomDir;
 typedef struct { u32 parent, sibling; u64 offset, size; u32 hash, name_len; char name[]; } RomFile;
 #define NONE 0xFFFFFFFFu
+
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+#include "ps5/romfs.h"
+static void *rom_stream;
+static Ps5RomRead stream_read;
+Ps5StockMotion ps5_stock_motion;
+
+int ps5_mount_romfs(void *source, uint64_t bytes, Ps5RomRead read) {
+    u64 h[10];
+    if (stream_read || rom.dirs || !read || bytes < sizeof h || !read(source, 0, h, sizeof h)) return 0;
+    if (h[0] != sizeof h || h[9] < sizeof h || h[9] > bytes ||
+        h[4] < sizeof(RomDir) || h[8] < sizeof(RomFile) || h[4] > (8u << 20) || h[8] > (8u << 20)) return 0;
+    for (unsigned i = 1; i < 9; i += 2)
+        if (h[i] < sizeof h || h[i] > bytes || h[i + 1] > bytes - h[i]) return 0;
+    u8 *dirs = malloc(h[4]), *files = malloc(h[8]);
+    if (!dirs || !files || !read(source, h[3], dirs, h[4]) || !read(source, h[7], files, h[8])) {
+        free(dirs);
+        free(files);
+        return 0;
+    }
+    rom.dirs = dirs;
+    rom.files = files;
+    rom.data = h[9];
+    rom.size = bytes;
+    rom_stream = source;
+    stream_read = read;
+    return 1;
+}
+
+void ps5_unmount_romfs(void) {
+    ps5_stock_motion = NULL;
+    if (!stream_read) return;
+    free(rom.dirs);
+    free(rom.files);
+    rom.dirs = rom.files = NULL;
+    rom.data = rom.size = 0;
+    rom_stream = NULL;
+    stream_read = NULL;
+}
+#endif
 
 void rb_guest_writing(void *p, u64 n);   /* (hle_rb_state.c: the rollback state map's read-only pages opened for the system's write) */
 static int pread_all(HANDLE h, u64 offset, void *buf, u64 size) {
@@ -317,9 +383,26 @@ static void rom_crypt_key(u8 rk[11][16]) { if (rom_aes_plain) rom_aes_plain_key(
 static void rom_crypt_ctr(const RomCrypt *c, u64 pos, u8 *p, u64 n) { if (rom_aes_plain) rom_aes_plain_ctr(c, pos, p, n); else rom_aes_ctr(c, pos, p, n); }
 #endif
 
-/* pread_all of a RomFS source, with what romfs.crypt says is encrypted of it decrypted. */
-static int rom_src_read(u32 src, HANDLE h, u64 offset, void *buf, u64 size) {
-    if (!pread_all(h, offset, buf, size)) return 0;
+static int rom_pread(RomHandle h, u64 offset, void *buf, u64 size) {
+#if defined(__PROSPERO__) || defined(OPENSMASH_POSIX_ROMFS)
+    if (offset > INT64_MAX || size > INT64_MAX - offset) return 0;
+    u8 *p = buf;
+    rb_guest_writing(buf, size);
+    while (size) {
+        size_t chunk = size > (1 << 20) ? (1 << 20) : (size_t)size;
+        int64_t n = rom_read_fd(h, p, chunk, (int64_t)offset);
+        if (n <= 0) return 0;
+        p += n; offset += n; size -= n;
+    }
+    return 1;
+#else
+    return pread_all(h, offset, buf, size);
+#endif
+}
+
+/* rom_pread of a RomFS source, with what romfs.crypt says is encrypted of it decrypted. */
+static int rom_src_read(u32 src, RomHandle h, u64 offset, void *buf, u64 size) {
+    if (!rom_pread(h, offset, buf, size)) return 0;
     u32 k = 0;
     for (u32 hi = rom_crypt[src].n; k < hi;) {   /* the first that ends after `offset` */
         u32 mid = (k + hi) / 2;
@@ -369,7 +452,7 @@ static int rom_crypt_order(const void *a, const void *b) {
 /* Samples of a file read in place ("<file>\t=\t<at>\t<size>\t<crc32>" in romfs.crypt, tools/update.py patch_samples), looked at at
  * each start: a file that was changed, replaced or cut short under its name would be read as the game's data. */
 typedef struct { u64 at; u32 src, size, crc; } RomSample;
-static HANDLE rom_source(u32 s) { return s == ROM_SOURCES ? rom.file : rom.sources[s]; }
+static RomHandle rom_source(u32 s) { return s == ROM_SOURCES ? rom.file : rom.sources[s]; }
 
 static void rom_samples_check(const RomSample *v, u32 n) {
     if (!n) return;
@@ -470,6 +553,14 @@ static void rom_crypt_open(void) {
 
 /* Read image bytes [at, at + size). */
 static int rom_read(u64 at, void *buf, u64 size) {
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+    if (stream_read) {
+        if (at > rom.size || size > rom.size - at) return 0;
+        if (!size) return 1;
+        rb_guest_writing(buf, size);
+        return stream_read(rom_stream, at, buf, (size_t)size);
+    }
+#endif
     if (!rom.layers) return rom_src_read(ROM_SOURCES, rom.file, rom.base + at, buf, size);
     if (at + size > rom.size) return 0;
     u32 lo = 0, hi = rom.nlayers;   /* the last layer starting at or before `at` */
@@ -489,7 +580,18 @@ static int rom_read(u64 at, void *buf, u64 size) {
     return 1;
 }
 
-static HANDLE rom_file_open(const char *path) {
+static RomHandle rom_file_open(const char *path) {
+#if defined(__PROSPERO__) || defined(OPENSMASH_POSIX_ROMFS)
+    char local[2048];
+    if (*path != '/') {
+        int length = snprintf(local, sizeof local, "%s/%s", rt_data_dir, path);
+        if (length < 0 || (size_t)length >= sizeof local) rt_fatal("RomFS path is too long");
+        path = local;
+    }
+    int fd = rom_open_fd(path);
+    if (fd < 0) rt_fatal("cannot open the game's RomFS source %s", path);
+    return fd;
+#else
     HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         /* (the folder was moved or copied: romfs.cfg names its own files by their old full path. A file inside the
@@ -508,6 +610,7 @@ static HANDLE rom_file_open(const char *path) {
         rt_fatal("The game needs this file and can't open it: %s. It was moved, renamed or deleted, or its drive is not connected. Put it back, or press Set up "
                  "again in Infinity Launcher and show where it is now. (The whole folder moved to another PC: run the installer there once.)", path);
     return h;
+#endif
 }
 
 /* romfs.unverified.txt beside romfs.cfg (tools/update.py): 16 KB blocks of the updated RomFS whose
@@ -538,6 +641,9 @@ static void rom_unverified_note(void) {
 /* romfs.cfg: "<file>\n<byte offset>\n" (the image in place in one file), or "layered\n<layer
  * map>\n<source 0>\n<source 1>...\n" (tools/update.py). */
 static void rom_open(void) {
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+    if (stream_read) return;
+#endif
     char cfg[1024], path[1024];
     snprintf(cfg, sizeof cfg, "%s/romfs.cfg", rt_data_dir);
     FILE *f = fopen(cfg, "r");
@@ -553,20 +659,22 @@ static void rom_open(void) {
             if (path[0]) { snprintf(rom_paths[n], sizeof rom_paths[n], "%s", path); rom.sources[n++] = rom_file_open(path); }
         }
         rom_crypt_open();
-        HANDLE m = rom_file_open(map);
+        RomHandle m = rom_file_open(map);
         u8 head[24];
-        if (!pread_all(m, 0, head, sizeof head) || memcmp(head, "SSBUROM1", 8)) rt_fatal("%s: not a layer map", map);
+        if (!rom_pread(m, 0, head, sizeof head) || memcmp(head, "SSBUROM1", 8)) rt_fatal("%s: not a layer map", map);
         memcpy(&rom.size, head + 8, 8);
         memcpy(&rom.nlayers, head + 16, 4);
         rom.layers = malloc(sizeof *rom.layers * rom.nlayers);
-        if (!rom.nlayers || !pread_all(m, sizeof head, rom.layers, sizeof *rom.layers * rom.nlayers))
+        if (!rom.nlayers || !rom.layers || !rom_pread(m, sizeof head, rom.layers, sizeof *rom.layers * rom.nlayers))
             rt_fatal("%s: cannot read its %u layers", map, rom.nlayers);
-        CloseHandle(m);
+        rom_close_fd(m);
         for (u32 k = 0; k < rom.nlayers; k++)
             if (rom.layers[k].src != LAYER_ZERO && rom.layers[k].src >= n) rt_fatal("%s: layer %u names source %u of %u", map, k, rom.layers[k].src, n);
         fprintf(stderr, "[fs] RomFS: %llu bytes in %u layers from %u files (%s)\n", rom.size, rom.nlayers, n, cfg);
     } else {
-        if (fscanf(f, "%llu", &rom.base) != 1) rt_fatal("cannot read %s", cfg);
+        unsigned long long base;
+        if (fscanf(f, "%llu", &base) != 1) rt_fatal("cannot read %s", cfg);
+        rom.base = base;
         rom.file = rom_file_open(path);
         snprintf(rom_paths[ROM_SOURCES], sizeof rom_paths[ROM_SOURCES], "%s", path);
         rom_crypt_open();
@@ -577,7 +685,7 @@ static void rom_open(void) {
     if (!rom_read(0, h, sizeof h) || h[0] != 0x50) rt_fatal("%s: no RomFS image there", cfg);
     rom.dirs = malloc(h[4]);
     rom.files = malloc(h[8]);
-    if (!rom_read(h[3], rom.dirs, h[4]) || !rom_read(h[7], rom.files, h[8]))
+    if (!rom.dirs || !rom.files || !rom_read(h[3], rom.dirs, h[4]) || !rom_read(h[7], rom.files, h[8]))
         rt_fatal("cannot read the RomFS tables");
     rom.data = h[9];
 }
@@ -618,6 +726,9 @@ static struct Mount {
     char work[540];         /* save: the working folder (the journal, below) */
     char **tomb; int ntomb; /* save: paths deleted since the last commit */
     int pending;            /* save: a commit was decided but not all of it applied yet */
+#ifdef SSU_SAVE_SESSION
+    int session;            /* save only, protected by jlock */
+#endif
 } mounts[16];
 
 typedef struct Handle {
@@ -629,6 +740,9 @@ typedef struct Handle {
     int new_save_language;    /* no file: ARCropolis' question before there is a save (new_save_language), the answer + 1 */
     u64 offset, size;         /* rom file: data offset in the RomFS image and length */
     u64 accessor;             /* arc file: guest nn-fuse IFile */
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+    const u8 *stock_motion;   /* immutable session data, owned by the launcher */
+#endif
     char **names; u8 *types; u64 *sizes; i64 count, next;   /* directory listing */
     size_t list_cap;
     int list_failed;
@@ -665,6 +779,38 @@ static struct Mount *mount_named(const char *name) {
     return NULL;
 }
 
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+/* Only used after a real mount lookup has failed. No writes, redirects from
+ * mods:, or synthesized c00 when a requested costume doesn't exist. */
+static u32 stock_motion_file(const char *path, int mode, Handle *h) {
+    if (!ps5_stock_motion || strncmp(path, "arc:/", 5)) return R_NOT_MOUNTED;
+    path += 5;
+    while (*path == '/') ++path;
+    if (strncmp(path, "fighter/", 8)) return R_NOT_MOUNTED;
+    char key[96];
+    size_t i = 0;
+    for (; i < sizeof key - 1 && path[i]; ++i) {
+        unsigned char ch = (unsigned char)path[i];
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        if ((ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') &&
+            ch != '_' && ch != '/' && ch != '.') return R_PATH_NOT_FOUND;
+        key[i] = (char)ch;
+    }
+    if (path[i]) return R_PATH_NOT_FOUND;
+    key[i] = 0;
+    if (!strstr(key, "/motion/body/") || strstr(key, "..")) return R_NOT_MOUNTED;
+    if (mode != OPEN_READ) return R_UNSUPPORTED;
+    size_t size = 0;
+    const u8 *data = ps5_stock_motion(key, &size);
+    u32 result = data && size >= 24 && size <= 262144 ? 0 : R_PATH_NOT_FOUND;
+    if (!result && h) {
+        h->stock_motion = data;
+        h->size = size;
+    }
+    return result;
+}
+#endif
+
 static void make_dirs(const char *path) {   /* every folder of the chain */
     char tmp[1024];
     snprintf(tmp, sizeof tmp, "%s", path);
@@ -685,6 +831,9 @@ static u32 add_mount(const char *name, MountKind kind, const char *root, const c
             snprintf(mounts[i].work, sizeof mounts[i].work, "%s", work ? work : "");
             mounts[i].tomb = NULL;
             mounts[i].ntomb = mounts[i].pending = 0;
+#ifdef SSU_SAVE_SESSION
+            mounts[i].session = -1;
+#endif
             mounts[i].accessor = accessor;
             mounts[i].id = ++serial;
             if (kind == M_HOST) make_dirs(root);
@@ -701,8 +850,141 @@ static u32 add_mount(const char *name, MountKind kind, const char *root, const c
 static char **mods_list;   /* (any number, any length: a big modpack has hundreds of folders) */
 static int mods_count = -1;
 
+#ifdef __PROSPERO__
+/* PS5 local original-plugin test: the enabled mods are the marketplace library's folders,
+ * /data/opensmash/marketplace/files/<key>/<sub>, never <data dir>/../../mods (a PC layout).
+ * <data dir>/../skyline/mods.txt (tools/ps5/launcher/skyline_player.py) lists them, one
+ * "<key>/<sub>" per line: <key> is <decimal>-<decimal>-<32 lowercase hex>, <sub> 3+ digits.
+ * Read once, in binary. Anything else - no file, an empty file, a blank line, CR, spaces,
+ * "..", extra slashes, NUL, a line over 127 bytes, over 4096 lines,
+ * a repeated line, a read error - fails closed: no mod is shown. */
+#define PS5_MODS_FILES "/data/opensmash/marketplace/files"
+#define PS5_MODS_NONE "/data/opensmash/marketplace/files/.ssu-no-mod"   /* (never a mod folder: not found) */
+#define PS5_MODS_LINE_MAX 127
+#define PS5_MODS_MAX 4096
+static char *ps5_mod_labels[PS5_MODS_MAX];
+static int ps5_mods_ok;   /* the list was read and every line was valid */
+
+static int ps5_mod_line_ok(const char *s, size_t n) {
+    size_t i = 0, d;
+    for (d = 0; i < n && s[i] >= '0' && s[i] <= '9'; i++) d++;          /* <decimal> */
+    if (!d || i >= n || s[i++] != '-') return 0;
+    for (d = 0; i < n && s[i] >= '0' && s[i] <= '9'; i++) d++;          /* <decimal> */
+    if (!d || i >= n || s[i++] != '-') return 0;
+    for (d = 0; i < n && ((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')); i++) d++;
+    if (d != 32 || i >= n || s[i++] != '/') return 0;                    /* <32 lowercase hex> '/' */
+    for (d = 0; i < n && s[i] >= '0' && s[i] <= '9'; i++) d++;          /* <3+ digits> */
+    return d >= 3 && i == n;
+}
+
+/* A plugin may open sd:/ultimate/mods/hdr/... by name. Labels have no
+ * authority over the host paths, which only ever come from mods.txt. */
+static void ps5_read_mod_labels(void) {
+    char path[1024], line[PS5_MODS_LINE_MAX + 260];
+    snprintf(path, sizeof path, "%s/../skyline/mod_labels.txt", rt_data_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    int at = 0;
+    while (at < mods_count && fgets(line, sizeof line, f)) {
+        char *tab = strchr(line, '\t'), *nl = strchr(line, '\n');
+        if (!tab || !nl || tab >= nl) break;
+        *tab++ = 0;
+        *nl = 0;
+        if (!*tab || nl - tab > 255 || strpbrk(tab, "\\/:\r\t") ||
+            !strcmp(tab, ".") || !strcmp(tab, "..")) continue;
+        while (at < mods_count && strcmp(mods_list[at], line)) at++;
+        if (at == mods_count) break;
+        size_t n = (size_t)(nl - tab) + 1;
+        ps5_mod_labels[at] = malloc(n);
+        if (ps5_mod_labels[at]) memcpy(ps5_mod_labels[at], tab, n);
+        at++;
+    }
+    fclose(f);
+}
+
+static void ps5_load_mods_list(void) {
+    char path[1024];
+    char *buf = NULL;
+    long size = 0;
+    int ok = 0, cap = 0;
+    mods_count = 0;
+    ps5_mods_ok = 0;
+    if (!ssu_skyline_active()) return;
+    snprintf(path, sizeof path, "%s/../skyline/mods.txt", rt_data_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) goto done;
+    if (fseek(f, 0, SEEK_END) || (size = ftell(f)) <= 0 || size > (long)PS5_MODS_MAX * (PS5_MODS_LINE_MAX + 1) ||
+        fseek(f, 0, SEEK_SET) || !(buf = malloc((size_t)size)) || fread(buf, 1, (size_t)size, f) != (size_t)size ||
+        ferror(f) || memchr(buf, 0, (size_t)size) || memchr(buf, '\r', (size_t)size))
+        goto done;
+    for (long at = 0; at < size;) {
+        const char *nl = memchr(buf + at, '\n', (size_t)(size - at));
+        size_t len = nl ? (size_t)(nl - (buf + at)) : (size_t)(size - at);   /* (the last line may end at EOF) */
+        if (!len || len > PS5_MODS_LINE_MAX || !ps5_mod_line_ok(buf + at, len) || mods_count == PS5_MODS_MAX) goto done;
+        for (int k = 0; k < mods_count; k++) if (strlen(mods_list[k]) == len && !memcmp(mods_list[k], buf + at, len)) goto done;
+        if (mods_count == cap) {
+            char **more = realloc(mods_list, (size_t)(cap = cap ? cap * 2 : 64) * sizeof *mods_list);
+            if (!more) goto done;
+            mods_list = more;
+        }
+        char *copy = malloc(len + 1);
+        if (!copy) goto done;
+        memcpy(copy, buf + at, len);
+        copy[len] = 0;
+        mods_list[mods_count++] = copy;
+        at += (long)len + (nl ? 1 : 0);
+    }
+    ok = mods_count > 0;
+done:
+    if (f) fclose(f);
+    free(buf);
+    if (!ok) {
+        for (int k = 0; k < mods_count; k++) free(mods_list[k]);
+        free(mods_list);
+        mods_list = NULL;
+        mods_count = 0;
+        fprintf(stderr, "[fs] PS5 plugin test: no valid skyline/mods.txt, no mods shown at mods: or sd:/ultimate/mods\n");
+    } else
+        fprintf(stderr, "[fs] PS5 plugin test: %d enabled mod folder(s) from the marketplace library, read-only\n", mods_count);
+    if (ok) ps5_read_mod_labels();
+    ps5_mods_ok = ok;
+}
+
+/* A path inside a mod that climbs out with "..", or names a drive or stream with ':' or '\\',
+ * is not served (the PC layout leaves this to the host). */
+static int ps5_mod_rest_bad(const char *rest) {
+    if (strchr(rest, '\\') || strchr(rest, ':')) return 1;
+    for (const char *p = rest; *p;) {
+        while (*p == '/') p++;
+        const char *s = p;
+        while (*p && *p != '/') p++;
+        if (p - s == 2 && s[0] == '.' && s[1] == '.') return 1;
+    }
+    return 0;
+}
+
+/* "<root>/<rest>", or PS5_MODS_NONE if it does not fit. */
+static void ps5_mod_join(char *out, size_t n, const char *root, const char *rest) {
+    while (*rest == '/') rest++;
+    int len = *rest ? snprintf(out, n, "%s/%s", root, rest) : snprintf(out, n, "%s", root);
+    if (len < 0 || (size_t)len >= n) snprintf(out, n, "%s", PS5_MODS_NONE);
+}
+
+/* mods: and sd:/ultimate/mods (any case, leading slashes) are the plugin test's read-only areas. */
+static int ps5_mods_area(const struct Mount *m, const char *rest) {
+    if (!m || m->kind != M_HOST) return 0;
+    if (!strcmp(m->name, "mods")) return 1;
+    if (strcmp(m->name, "sd")) return 0;
+    rest += strspn(rest, "/");
+    return !_strnicmp(rest, "ultimate/mods", 13) && (!rest[13] || rest[13] == '/');
+}
+#endif
+
 static void load_mods_list(void) {
     if (mods_count < 0) {
+#ifdef __PROSPERO__
+        ps5_load_mods_list();
+#else
         char path[1024], line[4096];
         snprintf(path, sizeof path, "%s/../skyline/mods.txt", rt_data_dir);
         FILE *f = fopen(path, "r");
@@ -720,12 +1002,17 @@ static void load_mods_list(void) {
             mods_count++;
         }
         if (f) fclose(f);
+#endif
     }
 }
 
 /* sd:/ultimate/mods as ARCropolis sees it: the turned-on mods only (dump/skyline/mods.txt), each data
  * root a folder of its own - a pack's "Pack/(Moveset) X" is "Pack - (Moveset) X" there. */
-static void mod_folder_name(char *out, size_t n, const char *root) {
+static void mod_folder_name(char *out, size_t n, int i) {
+    const char *root = mods_list[i];
+#ifdef __PROSPERO__
+    if (ps5_mod_labels[i]) { snprintf(out, n, "%s", ps5_mod_labels[i]); return; }
+#endif
     if (*root == '.') { snprintf(out, n, "WindowSmash %s", root + 1); return; }   /* (mods/.characters: tools/mods.py; a dot would hide it) */
     snprintf(out, n, "%s", root);
     for (char *p = out; *p; p++) if (*p == '/') { memmove(p + 3, p + 1, strlen(p + 1) + 1); memcpy(p, " - ", 3); p += 2; }
@@ -734,7 +1021,7 @@ static const char *mod_root_named(const char *name, size_t len) {
     char flat[4200];
     load_mods_list();
     for (int i = 0; i < mods_count; i++) {
-        mod_folder_name(flat, sizeof flat, mods_list[i]);
+        mod_folder_name(flat, sizeof flat, i);
         if (strlen(flat) == len && !_strnicmp(flat, name, len)) return mods_list[i];
     }
     return NULL;
@@ -773,22 +1060,53 @@ static int hidden_from_arcropolis(const char *dir, const char *name) {
 static void mods_path(char *out, size_t n, const char *rest) {
     load_mods_list();
     for (int i = mods_count; i-- > 0;) {
+#ifdef __PROSPERO__
+        char root[256];
+        snprintf(root, sizeof root, PS5_MODS_FILES "/%s", mods_list[i]);
+        ps5_mod_join(out, n, root, rest);
+#else
         snprintf(out, n, "%s/../../mods/%s/%s", rt_data_dir, mods_list[i], rest);
+#endif
         if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES) return;
     }
+#ifdef __PROSPERO__
+    ps5_mod_join(out, n, PS5_MODS_NONE, rest);
+#else
     snprintf(out, n, "%s/../skyline/sd/ultimate/no-mod/%s", rt_data_dir, rest);
+#endif
 }
 
 static void host_path(char *out, size_t n, struct Mount *m, const char *rest) {
     while (*rest == '/') rest++;
+#ifdef __PROSPERO__
+    if ((!strcmp(m->name, "mods") || (!strcmp(m->name, "sd") && ps5_mods_area(m, rest))) && ps5_mod_rest_bad(rest)) {
+        snprintf(out, n, "%s", PS5_MODS_NONE);
+        return;
+    }
+#endif
     if (!strcmp(m->name, "mods")) { mods_path(out, n, rest); return; }
     /* (Skyline plugins' SD card: its ultimate/mods is the mods folder, tools/mods.py's) */
     if (!strcmp(m->name, "sd") && !_strnicmp(rest, "ultimate/mods", 13) && (!rest[13] || rest[13] == '/')) {
         const char *sub = rest + 13 + (rest[13] == '/'), *end = strchr(sub, '/');
         size_t len = end ? (size_t)(end - sub) : strlen(sub);
         const char *root = len ? mod_root_named(sub, len) : NULL;
+#ifdef __PROSPERO__
+        if (root) {
+            char base[256];
+            snprintf(base, sizeof base, PS5_MODS_FILES "/%s", root);
+            ps5_mod_join(out, n, base, end ? end : "");
+        } else if (!len && ps5_mods_ok) {   /* sd:/ultimate/mods itself: a folder that is there */
+            snprintf(out, n, "%s", PS5_MODS_FILES);
+            for (int i = 0; i < mods_count; i++) {
+                snprintf(out, n, PS5_MODS_FILES "/%s", mods_list[i]);
+                if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES) break;
+            }
+        } else   /* an unknown name, or no valid list: never the library root or another folder */
+            snprintf(out, n, "%s", PS5_MODS_NONE);
+#else
         if (root) snprintf(out, n, "%s/../../mods/%s%s", rt_data_dir, root, end ? end : "");
         else snprintf(out, n, "%s/../../mods%s", rt_data_dir, rest + 13);
+#endif
     } else
         snprintf(out, n, "%s/%s", m->root, rest);
     for (char *p = out; *p; p++) if (*p == '/') *p = '\\';
@@ -826,6 +1144,9 @@ static int rb_io_tracing(void) {
 static int rb_fs_rom = -1;
 static int rb_fs_rom_on(void) { if (rb_fs_rom < 0) { const char *e = getenv("SSBU_RB_FS_ROM"); rb_fs_rom = !(e && *e == '0'); } return rb_fs_rom; }
 static int rb_rom_handle(const Handle *h) {   /* (the lock held) */
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+    if (h->stock_motion) return 0; /* cannot be restored as a RomFS offset */
+#endif
     if (!rb_fs_rom_on() || !h->used || h->kind != FILE_ENTRY || h->host || (h->mode & OPEN_WRITE) || h->system_save || h->names) return 0;
     for (int m = 0; m < 16; m++) if (mounts[m].id == h->mount) return mounts[m].kind == M_ROM;
     return 0;
@@ -1026,7 +1347,9 @@ static SaveLock lock_saves(const char *root) {   /* (flock: the shim's objects h
 }
 static int saves_locked(SaveLock fd) { return fd >= 0; }
 static void unlock_saves(SaveLock fd) { if (fd >= 0) close(fd); }
+#ifndef SSU_SAVE_SESSION
 static int pid_alive(DWORD pid) { return pid && pid <= 0x7FFFFFFF && (kill((pid_t)pid, 0) == 0 || errno == EPERM); }
+#endif
 /* The names in a folder: POSIX makes them durable only so. 0 if that failed (an I/O error). Some
  * file systems cannot flush a folder at all (EINVAL, ENOTSUP, ENOSYS: some network and FUSE
  * ones): there the save goes on as it did before folders were flushed, with no promise about a
@@ -1034,8 +1357,18 @@ static int pid_alive(DWORD pid) { return pid && pid <= 0x7FFFFFFF && (kill((pid_
 static int flush_dir(const char *path) {
     static int unflushable_said;
     char unix_path[1024];
+#ifdef __PROSPERO__
+    int fd = open(rt_unix_path(path, unix_path, sizeof unix_path), O_RDONLY | O_DIRECTORY | O_CLOEXEC), r = -1;
+    if (fd < 0) {
+        int err = errno;
+        fprintf(stderr, "[fs] opening save directory %s for flush failed (errno %d)\n", unix_path, err);
+        SetLastError(rt_win32_error(err));
+        return 0;
+    }
+#else
     int fd = open(rt_unix_path(path, unix_path, sizeof unix_path), O_RDONLY | O_CLOEXEC), r = -1;
     if (fd < 0) { SetLastError(rt_win32_error(errno)); return 0; }
+#endif
 #ifdef __APPLE__
     if ((r = fcntl(fd, F_FULLFSYNC)))   /* (fsync leaves it in the drive's cache) */
 #endif
@@ -1163,9 +1496,22 @@ static int move_file(const char *from, const char *to) {
 }
 /* A move that never replaces (0 if something is at `to`), on the disk when it returns: the
  * journal becoming the marker. */
-static int move_new(const char *from, const char *to) {
+static int move_new(const char *from, const char *to, SaveLock lock) {
+    DWORD flags = MOVEFILE_WRITE_THROUGH;
+#ifdef __PROSPERO__
+    /* The save lock serializes all writers of this marker. Use the title's
+     * ordinary atomic rename once its absence has been verified under that lock. */
+    if (saves_locked(lock)) {
+        if (attributes(to) != INVALID_FILE_ATTRIBUTES) { SetLastError(ERROR_ALREADY_EXISTS); return 0; }
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) return 0;
+        flags |= MOVEFILE_REPLACE_EXISTING;
+    }
+#else
+    (void)lock;
+#endif
     for (DWORD wait = 1;; wait *= 2) {
-        if (MoveFileExA(from, to, MOVEFILE_WRITE_THROUGH)) return 1;
+        if (MoveFileExA(from, to, flags)) return 1;
         if (!held() || wait > 512) return 0;
         Sleep(wait);
     }
@@ -1466,7 +1812,7 @@ static int journal_settle(struct Mount *m) {
 
 /* Before a save is mounted: finish a commit that was decided, then drop the working folders
  * and half-written journals of processes that no longer run. */
-static u32 journal_recover(const char *root) {
+static u32 journal_recover(const char *root, int clean_stale) {
     char pat[1024], parent[1024], path[1024];
     const char *leaf = strrchr(root, '\\') ? strrchr(root, '\\') + 1 : root;
     size_t n = strlen(leaf);
@@ -1474,6 +1820,7 @@ static u32 journal_recover(const char *root) {
     int decided = attributes(path) != INVALID_FILE_ATTRIBUTES, applied = journal_apply(root);
     if (applied < 0) return R_HOST_FAILURE;   /* (nothing is dropped while a commit still needs its files) */
     if (decided && applied) fprintf(stderr, "[fs] finished applying a save that was committed but cut short (%s)\n", root);
+    if (!clean_stale) return 0;
     snprintf(pat, sizeof pat, "%s.*", root);
     parent_of(parent, sizeof parent, root);
     WIN32_FIND_DATAA fd;
@@ -1486,7 +1833,12 @@ static u32 journal_recover(const char *root) {
         else if (!_strnicmp(name + n + 1, "journal.", 8)) pid = name + n + 9;
         if (!pid || !pid[0] || strlen(pid) > 10 || strspn(pid, "0123456789") != strlen(pid)) continue;
         unsigned long long id = strtoull(pid, NULL, 10);
-        if (id > 0xFFFFFFFFull || (DWORD)id == GetCurrentProcessId() || pid_alive((DWORD)id)) continue;
+        if (id > 0xFFFFFFFFull || (DWORD)id == GetCurrentProcessId()) continue;
+#ifndef SSU_SAVE_SESSION
+        if (pid_alive((DWORD)id)) continue;
+#else
+        ps5_note("Recovering uncommitted files from a previous save session");
+#endif
         join(path, sizeof path, parent, name);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) remove_tree(path); else delete_file(path);
         fprintf(stderr, "[fs] dropped %s, not committed by a run that ended (process %llu)\n", name, id);
@@ -1551,7 +1903,7 @@ static u32 journal_commit(struct Mount *m) {
     /* the decision: the journal takes the marker's name, never over another marker (journal_apply
      * above left none). A move that went through but whose flush failed is decided but not known
      * to be on the disk: left pending, not applied now */
-    int synced = ok && move_new(journal, marker);
+    int synced = ok && move_new(journal, marker, l);
     DWORD move_error = GetLastError();
     if (ok && !synced) {   /* (journal_apply above left no marker, but without the lock another process may have put its
                             * own there in between: a marker counts as this decision only if its W line is this process) */
@@ -1588,8 +1940,27 @@ static u32 journal_mount(const char *name, const char *where) {
     u32 r = mount_named(name) || save_mounted(root) ? R_MOUNT_EXISTS : 0;
     if (!r) {
         make_dirs(root);
+        int clean_stale = 1;
+#ifdef SSU_SAVE_SESSION
+        char unix_root[1024];
+        ps5_note("Opening save session");
+        int session = ps5_save_session(rt_unix_path(root, unix_root, sizeof unix_root));
+        if (session < 0) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN) {
+                ps5_note("Save already mounted by another session");
+                LeaveCriticalSection(&jlock);
+                return R_MOUNT_EXISTS;
+            }
+            clean_stale = 0;
+            ps5_note("Save session lock unavailable. Keeping old work folders");
+        }
+#endif
         SaveLock l = lock_saves(root);
-        r = saves_go_on(l, root, "the save is not mounted") ? journal_recover(root) : R_HOST_FAILURE;   /* (strict: nothing recovered or dropped without it) */
+#ifdef SSU_SAVE_SESSION
+        clean_stale = clean_stale && saves_locked(l);
+        ps5_note("Recovering save journal");
+#endif
+        r = saves_go_on(l, root, "the save is not mounted") ? journal_recover(root, clean_stale) : R_HOST_FAILURE;   /* (strict: nothing recovered or dropped without it) */
         if (!r) {   /* (left by a process that had this number before) */
             snprintf(work, sizeof work, "%s.work.%lu", root, (unsigned long)GetCurrentProcessId());
             snprintf(journal, sizeof journal, "%s.journal.%lu", root, (unsigned long)GetCurrentProcessId());
@@ -1600,6 +1971,11 @@ static u32 journal_mount(const char *name, const char *where) {
         unlock_saves(l);
         if (r) fprintf(stderr, "[fs] cannot mount the save in %s (error %lu)\n", root, (unsigned long)GetLastError());
         else r = add_mount(name, M_SAVE, root, work, 0);
+#ifdef SSU_SAVE_SESSION
+        if (!r) mount_named(name)->session = session;
+        else if (session >= 0) close(session);
+        ps5_note(r ? "Save mount failed" : "Save mounted");
+#endif
     }
     LeaveCriticalSection(&jlock);
     return r;
@@ -1746,10 +2122,13 @@ void rb_map_install(void);   /* (hle_rb_map.c) */
 #else
 static void rb_map_install(void) {}
 #endif
+static u32 mount_game_rom(const char *name) {   /* (the PS5 launcher's startup check mounts it too: tools/ps5/launcher/boot_fs.c) */
+    ready();
+    return add_mount(name, M_ROM, "", NULL, 0);
+}
 /* (once the RomFS is there, Skyline's plugins load, as on the console) */
 HLE(_ZN2nn2fs8MountRomEPKcPvm) {
-    ready();
-    u32 r = add_mount(P(char, c->x[0]), M_ROM, "", NULL, 0);
+    u32 r = mount_game_rom(P(char, c->x[0]));
     if (!r) { select_screen_install(); replay_video_install(); skyline_load_plugins(c); native_mods_load(); rb_map_install(); mod_play_start(); }   /* (rb_map_install: hle_rb_map.c, the rollback state map's allocator hooks) */   /* (more select-screen tiles: hle_select_screen.c; the fighter SDK's hook.h mods: hle_native_mods.c) */
     c->x[0] = r;
 }
@@ -1806,6 +2185,9 @@ HLE(_ZN2nn2fs7UnmountEPKc) {   /* uncommitted changes to a save are discarded, a
         if (journal_settle(m)) remove_tree(m->work);
         else fprintf(stderr, "[fs] %s: a save is not all applied yet; finished at the next start\n", m->root);
         tomb_clear(m);
+#ifdef SSU_SAVE_SESSION
+        if (m->session >= 0) close(m->session);
+#endif
     }
     EnterCriticalSection(&lock);
     u64 accessor = m && m->kind == M_ARC ? m->accessor : 0;
@@ -1827,6 +2209,14 @@ HLE(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc) {
     const char *rest;
     ready();
     struct Mount *m = find_mount(P(char, c->x[1]), &rest);
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+    if (!m) {
+        u32 r = stock_motion_file(P(char, c->x[1]), OPEN_READ, NULL);
+        if (!r) st32(c->x[0], FILE_ENTRY);
+        c->x[0] = r;
+        return;
+    }
+#endif
     if (!m) { c->x[0] = R_NOT_MOUNTED; return; }
     if (m->kind == M_ROM) {
         u32 d, f = 0;
@@ -1849,6 +2239,14 @@ HLE(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc) {
         char path[1024];
         host_path(path, sizeof path, m, rest);
         DWORD a = GetFileAttributesA(path);
+#ifdef __PROSPERO__
+        if (!strcmp(m->name, "mods") && strstr(rest, ".marker")) {
+            static unsigned marker_checks;
+            if (__atomic_fetch_add(&marker_checks, 1, __ATOMIC_RELAXED) < 16)
+                fprintf(stderr, "[fs] plugin marker %s\n",
+                        a == INVALID_FILE_ATTRIBUTES ? "missing" : "found");
+        }
+#endif
         if (a == INVALID_FILE_ATTRIBUTES) { c->x[0] = R_PATH_NOT_FOUND; return; }
         st32(c->x[0], a & FILE_ATTRIBUTE_DIRECTORY ? DIR_ENTRY : FILE_ENTRY);
     }
@@ -1862,12 +2260,19 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     rb_trace_path = P(char, c->x[1]);
     struct Mount *m = find_mount(P(char, c->x[1]), &rest);
     int mode = (int)c->x[2];
-    if (!m) { c->x[0] = R_NOT_MOUNTED; return; }
     Handle h = {0};
     h.kind = FILE_ENTRY;
     h.mode = mode;
-    h.mount = m->id;
-    if (m->kind == M_ROM) {
+    if (m) h.mount = m->id;
+    if (!m) {
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+        u32 r = stock_motion_file(P(char, c->x[1]), mode, &h);
+        if (r) { c->x[0] = r; return; }
+#else
+        c->x[0] = R_NOT_MOUNTED;
+        return;
+#endif
+    } else if (m->kind == M_ROM) {
         u32 d, f;
         if (mode & OPEN_WRITE && (skyline_provides(rest) || rom_lookup(rest, &d, &f))) { c->x[0] = R_UNSUPPORTED; return; }
         if (skyline_provides(rest)) {   /* (an empty file: the plugin is native) */
@@ -1902,6 +2307,9 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
         c->x[0] = 0;
         return;
     } else {
+#ifdef __PROSPERO__
+        if (mode != OPEN_READ && ps5_mods_area(m, rest)) { c->x[0] = R_UNSUPPORTED; return; }
+#endif
         char path[1024];
         host_path(path, sizeof path, m, rest);
         h.host = open_for_game(path, GENERIC_READ | (mode & OPEN_WRITE ? GENERIC_WRITE : 0));
@@ -1961,6 +2369,13 @@ static u64 read_at(Handle *h, i64 offset, void *buf, u64 size) {
             ((u8 *)buf)[LANGUAGE_SAVE_OFFSET - (u64)offset] = (u8)(h->new_save_language - 1);
         return size;
     }
+#if defined(__PROSPERO__) || defined(OPENSMASH_TEST_STREAM_ROMFS)
+    if (h->stock_motion) {
+        rb_guest_writing(buf, size);
+        memcpy(buf, h->stock_motion + offset, size);
+        return size;
+    }
+#endif
     int ok = h->host ? pread_all(h->host, (u64)offset, buf, size) : rom_read(h->offset + (u64)offset, buf, size);
     rt_wrote(H2G(buf), size);   /* (after it: a save may come while this reads) */
     if (ok && h->system_save) system_save_language(total, offset, buf, size);
@@ -2041,6 +2456,9 @@ HLE(_ZN2nn2fs10CreateFileEPKcl) {   /* (path, size) */
     const char *rest;
     ready();
     struct Mount *m = find_mount(P(char, c->x[0]), &rest);
+#ifdef __PROSPERO__
+    if (ps5_mods_area(m, rest)) { c->x[0] = R_UNSUPPORTED; return; }   /* (the plugin test's mods are read-only) */
+#endif
     if (!m || m->kind == M_ROM || m->kind == M_ARC) { c->x[0] = m ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
     if (m->kind == M_SAVE) {
         EnterCriticalSection(&jlock);
@@ -2063,6 +2481,9 @@ HLE(_ZN2nn2fs10DeleteFileEPKc) {
     const char *rest;
     ready();
     struct Mount *m = find_mount(P(char, c->x[0]), &rest);
+#ifdef __PROSPERO__
+    if (ps5_mods_area(m, rest)) { c->x[0] = R_UNSUPPORTED; return; }   /* (the plugin test's mods are read-only) */
+#endif
     if (!m || m->kind == M_ROM || m->kind == M_ARC) { c->x[0] = m ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
     if (m->kind == M_SAVE) {
         EnterCriticalSection(&jlock);
@@ -2078,6 +2499,9 @@ HLE(_ZN2nn2fs15CreateDirectoryEPKc) {
     const char *rest;
     ready();
     struct Mount *m = find_mount(P(char, c->x[0]), &rest);
+#ifdef __PROSPERO__
+    if (ps5_mods_area(m, rest)) { c->x[0] = R_UNSUPPORTED; return; }   /* (the plugin test's mods are read-only) */
+#endif
     if (!m || m->kind == M_ROM || m->kind == M_ARC) { c->x[0] = m ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
     if (m->kind == M_SAVE) {
         EnterCriticalSection(&jlock);
@@ -2106,6 +2530,9 @@ HLE(_ZN2nn2fs15DeleteDirectoryEPKc) {
     const char *rest;
     ready();
     struct Mount *m = find_mount(P(char, c->x[0]), &rest);
+#ifdef __PROSPERO__
+    if (ps5_mods_area(m, rest)) { c->x[0] = R_UNSUPPORTED; return; }   /* (the plugin test's mods are read-only) */
+#endif
     if (!m || m->kind == M_ROM || m->kind == M_ARC) { c->x[0] = m ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
     if (m->kind == M_SAVE) {
         EnterCriticalSection(&jlock);
@@ -2178,16 +2605,25 @@ HLE(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci) {   /* (handle*, path,
         load_mods_list();   /* (the turned-on mods only) */
         char flat[4200];
         for (int i = 0; i < mods_count && (mode & LIST_DIRS) && !h.list_failed; i++) {
-            mod_folder_name(flat, sizeof flat, mods_list[i]);
+            mod_folder_name(flat, sizeof flat, i);
             listing_add(&h, flat, strlen(flat), DIR_ENTRY, 0);
         }
     } else if (!strcmp(m->name, "mods")) {
+#ifdef __PROSPERO__
+        if (ps5_mod_rest_bad(rest)) { c->x[0] = R_PATH_NOT_FOUND; return; }
+#endif
         /* every turned-on mod's files as one tree: a later mod's entry over an earlier one's */
         load_mods_list();
         int found = 0;
         for (int i = 0; i < mods_count && !h.list_failed; i++) {
             char path[4400];
+#ifdef __PROSPERO__
+            char root[256];
+            snprintf(root, sizeof root, PS5_MODS_FILES "/%s", mods_list[i]);
+            ps5_mod_join(path, sizeof path, root, rest);
+#else
             snprintf(path, sizeof path, "%s/../../mods/%s/%s", rt_data_dir, mods_list[i], rest + strspn(rest, "/"));
+#endif
             for (char *q = path; *q; q++) if (*q == '/') *q = '\\';
             strcat(path, "\\*");
             WIN32_FIND_DATAA fd;
@@ -2286,6 +2722,9 @@ static void rename_entry(Cpu *c) {   /* (from, to): a file or a directory */
     ready();
     struct Mount *a = find_mount(P(char, c->x[0]), &rest_a), *b = find_mount(P(char, c->x[1]), &rest_b);
     if (!a || !b || a->kind != M_HOST || b->kind != M_HOST) { c->x[0] = a && b ? R_UNSUPPORTED : R_NOT_MOUNTED; return; }
+#ifdef __PROSPERO__
+    if (ps5_mods_area(a, rest_a) || ps5_mods_area(b, rest_b)) { c->x[0] = R_UNSUPPORTED; return; }
+#endif
     char from[1024], to[1024];
     host_path(from, sizeof from, a, rest_a);
     host_path(to, sizeof to, b, rest_b);

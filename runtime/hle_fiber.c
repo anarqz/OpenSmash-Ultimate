@@ -62,6 +62,10 @@ static u64 started, reclaim_at, reclaimed;
 static u32 reclaim_from;   /* slots before reclaim looks: 1024 (SSBU_FIBER_RECLAIM_FROM for tests) */
 static SRWLOCK lock = SRWLOCK_INIT;
 static __declspec(thread) Fib *left;   /* what this thread last switched away from: not running once the switch is done */
+#ifdef OPENSMASH_PS5_STARTUP
+void boot_report(const char *, ...);
+static unsigned startup_entries;
+#endif
 volatile int rb_keep_fibers;   /* (rollback netplay, SSBU_RB: hle_rb_state.c sets it once a savestate exists) */
 
 /* ---- THE STACKS KEPT FOR THE SAVESTATES, GIVEN BACK ---- (SSBU_RB_FIBER_FREE, on unless 0: never deleted once a state was made)
@@ -525,6 +529,10 @@ static void WINAPI fiber_main(void *param) {
     Fib *f = param;
     arrived();
     fp_look(f->cpu->thread, "a fiber's start", 0);
+#ifdef OPENSMASH_PS5_STARTUP
+    if (++startup_entries <= 4)
+        boot_report("Game entered fiber %u at %#llx", startup_entries, (unsigned long long)f->cpu->x[30]);
+#endif
     rt_lookup(f->cpu->x[30])(f->cpu);
     rt_fatal("a fiber's entry function returned");
 }
@@ -602,7 +610,13 @@ HLE(_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizonES4_) {
             if (o + 24 > CONTEXT) { rt_fiber_no_stack++; rt_marks_refuse("a fiber whose stack is not where the others' are", "hle_fiber.c"); }
         }
 #endif
+#ifdef __PROSPERO__
+        /* The PS5 backs fiber stacks with physical memory. Give each worker
+         * two MiB of host stack plus the platform's inaccessible guard. */
+        LPVOID fiber = CreateFiberEx(64 << 10, 2u << 20, FIBER_FLAG_FLOAT_SWITCH, fiber_main, next);
+#else
         LPVOID fiber = CreateFiberEx(64 << 10, 64 << 20, FIBER_FLAG_FLOAT_SWITCH, fiber_main, next);
+#endif
         if (!fiber) rt_fatal("cannot create a host fiber (error %lu)", (unsigned long)GetLastError());
         host_made(next, fiber);
     } else {
@@ -617,3 +631,23 @@ HLE(_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizonES4_) {
     arrived();
     fp_look(c->thread, "a fiber going on", 0);
 }
+
+#ifdef OPENSMASH_PS5_STARTUP
+/* Called on the original stack after the last startup worker is joined. The
+ * root fibers borrow their thread's Cpu. A guest fiber owns its Cpu and stack. */
+void boot_detach_host_fiber(void);
+void boot_release_fibers(void) {
+    boot_detach_host_fiber();
+    left = NULL;
+    for (u32 i = 0; i < fib_count; ++i) {
+        Fib *f = fibs[i];
+        DeleteFiber(f->host);
+        if (f->guest) _aligned_free(f->cpu);
+        free(f);
+        fibs[i] = NULL;
+    }
+    memset(spare, 0, nspare * sizeof *spare);
+    fib_count = nspare = startup_entries = 0;
+    started = reclaim_at = reclaimed = 0;
+}
+#endif
