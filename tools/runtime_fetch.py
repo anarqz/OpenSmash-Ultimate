@@ -10,7 +10,7 @@ import sys
 import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # (msvc_deps, glslang_lib: also under python -P)
 
-REPO = "OpenSmash-Ultimate/OpenSmash-Ultimate"
+REPO = "anarqz/OpenSmash-Ultimate"   # (this fork's: its glslang-release.yml publishes the library of its own sources)
 URL = "https://github.com/" + REPO + "/releases/download/{tag}/{name}"
 
 

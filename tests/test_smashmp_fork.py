@@ -32,6 +32,10 @@ class SmashMPFork(unittest.TestCase):
             self.assertNotRegex(read(rel), r'SSBU_PREBUILT_RUNTIME|opensmash-runtime-windows|prebuilt_runtime_first', rel)
         self.assertNotIn('runtime-release.yml', read('.github/workflows/release.yml'))
 
+    def test_the_shader_library_comes_from_this_fork(self):
+        # (glslang-release.yml publishes it here; OpenSmash's repository has no library of this fork's sources)
+        self.assertIn('REPO = "anarqz/OpenSmash-Ultimate"', read('tools/runtime_fetch.py'))
+
     def test_both_networks(self):
         net = read('runtime/net.h')
         self.assertRegex(net, r'lobby\.opensmashultimate\.com')          # (OpenSmash's regions)
