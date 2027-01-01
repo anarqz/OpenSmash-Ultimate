@@ -6,11 +6,13 @@ build_id = "21450c647b8c5940ed5b68218ea128fd3c5d597d"
 build_id_at = 0x4f16f4c
 places = { nnMain = 0x2c5620, malloc = 0x353c430, free = 0x353c4b0, _Znwm = 0x353c1d0, nninitStartup = 0x2c55e0 }
 calls = [
+    "_ZN2nn6socket10InitializeEPvmmi",
     "_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_",
     "_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_",
     "_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj",
     "_ZN2nn6socket6SendToEiPKvmiPK8sockaddrj",
     "_ZN2nn6socket7ConnectEiPK8sockaddrj",
+    "_ZN2nn6socket8FinalizeEv",
     "_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj",
     "_ZN2nn6socket8RecvFromEiPvmiP8sockaddrPj",
     "_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE",
@@ -19,6 +21,7 @@ calls = [
     "_ZN2nn7account12AsyncContext7HasDoneEPb",
     "_ZN2nn7account12AsyncContext9GetResultEv",
     "_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE",
+    "_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm",
     "_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE",
     "_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE",
     "_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE",
