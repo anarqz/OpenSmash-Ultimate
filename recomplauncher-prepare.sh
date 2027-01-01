@@ -7,18 +7,23 @@
 # On SteamOS and the other image-based systems the build runs in OpenSmash's container (tools/linux/container.sh): it is
 # made without asking (--container), since the launcher has no terminal to ask in, and nothing is added to the system.
 #
-#   recomplauncher-prepare.sh -Game <folder> -ProdKeys <file or folder> [-TitleKeys <file>] [-Hdr] [-DryRun]
+#   recomplauncher-prepare.sh -Game <folder> -ProdKeys <file or folder> [-TitleKeys <file>] [-Firmware <folder>]
+#                             [-Hdr] [-DryRun]
+#
+# -Firmware: optional, the firmware's .nca files for the console's own fonts (with Chinese, Japanese and Korean text);
+# without it (the launcher keeps the bare flag) the game uses the open fonts: --no-firmware.
 #
 # -Hdr (SmashMP): after the build, HewDraw Remix for the game's Play mode setting (tools/hdr_setup.py); the setup
 # succeeds either way.
 #
 # Without a game folder (the launcher's rebuild after an update: recomplauncher.json "keeps_copy" leaves out the paths
-# and keeps the bare -Game, -ProdKeys and -TitleKeys) it builds from what dump/ already holds from the game files.
+# and keeps the bare -Game, -ProdKeys, -TitleKeys and -Firmware) it builds from what dump/ already holds from the
+# game files.
 root="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 cd "$root" || exit 1
 
-game="" prod="" title="" hdr="" dry=()
-flag() { case "$1" in -Game|-ProdKeys|-TitleKeys|-DryRun|-AcceptLicense|-Hdr) return 0;; esac; return 1; }
+game="" prod="" title="" firmware="" hdr="" dry=()
+flag() { case "$1" in -Game|-ProdKeys|-TitleKeys|-Firmware|-DryRun|-AcceptLicense|-Hdr) return 0;; esac; return 1; }
 while [ $# -gt 0 ]; do
     # (a flag's value, unless the launcher left it out: then the next is a flag, or there is none)
     if [ $# -ge 2 ] && ! flag "$2"; then value="$2" n=2; else value="" n=1; fi
@@ -26,6 +31,7 @@ while [ $# -gt 0 ]; do
         -Game) game="$value"; shift $n;;
         -ProdKeys) prod="$value"; shift $n;;
         -TitleKeys) title="$value"; shift $n;;
+        -Firmware) firmware="$value"; shift $n;;
         -DryRun) dry=(--dry-run); shift;;
         -Hdr) hdr=1; shift;;
         -AcceptLicense) shift;;   # (Windows' compiler download: nothing to accept here)
@@ -53,6 +59,8 @@ fi
 files=()
 [ -n "$game" ] && files+=(--game "$game")
 [ -n "$keys" ] && files+=(--keys "$keys")
+fonts=(--no-firmware)
+[ -n "$firmware" ] && fonts=(--firmware "$firmware")
 
 # (the launcher counts the game as set up once this is there: gone until this build succeeds)
 ready="$root/build/infinity_ready.txt"
@@ -99,7 +107,7 @@ while IFS= read -r line; do
     fi
     case "$line" in *"nothing that goes into the game changed"*|*"nothing to compile"*|*"nothing to do (delete it to build again)"*) nothing=1;; esac
     printf '%s\n' "$line" >&2
-done < <(bash "$root/install-opensmash.sh" "${files[@]}" --no-firmware --yes --no-update --container \
+done < <(bash "$root/install-opensmash.sh" "${files[@]}" "${fonts[@]}" --yes --no-update --container \
              "${dry[@]}" </dev/null 2>&1; echo "__exit $?")
 if [ "$code" != 0 ]; then
     # (a rebuild that needed the game files after all: with the marker gone, Set up asks for them)

@@ -21,7 +21,13 @@ class RecompLauncherManifest(unittest.TestCase):
     def test_format_and_inputs(self):
         self.assertEqual(self.data["format"], 1)
         ids = {i["id"] for i in self.data["inputs"]}
-        self.assertEqual(ids, {"game", "prodkeys", "titlekeys"})
+        self.assertEqual(ids, {"game", "prodkeys", "titlekeys", "firmware"})
+        # (the console's firmware is optional, for its fonts: a folder, and the setup goes without it)
+        firmware = next(i for i in self.data["inputs"] if i["id"] == "firmware")
+        self.assertIs(firmware["optional"], True)
+        self.assertEqual(firmware["formats"], [{"type": "folder"}])
+        args = self.data["prepare"]["args"]
+        self.assertEqual(args[args.index("-Firmware") + 1], "{input:firmware}")
         for i in self.data["inputs"]:
             if "shared" in i:
                 self.assertEqual(i["role"], "key")
@@ -48,7 +54,7 @@ class RecompLauncherManifest(unittest.TestCase):
         # do when dump/ has nothing of the game's)
         self.assertIs(self.data["prepare"]["keeps_copy"], True)
         args = [a for a in self.data["prepare"]["args"] if not a.startswith("{input:")]
-        self.assertEqual(args, ["-Game", "-ProdKeys", "-TitleKeys"])
+        self.assertEqual(args, ["-Game", "-ProdKeys", "-TitleKeys", "-Firmware"])
         runs = []
         if shutil.which("powershell"):
             runs.append(("tools/recomplauncher_prepare.ps1",
@@ -68,6 +74,39 @@ class RecompLauncherManifest(unittest.TestCase):
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn("Press Set up again in Infinity Launcher and choose the game files", done.stderr)
                 self.assertNotIn("unknown argument", done.stderr)
+
+    def test_the_setup_passes_the_firmware_on(self):
+        # (given: the installer's firmware folder; not given, the launcher keeps the bare flag: none, the open fonts)
+        runs = []   # (the script, what runs it, the installer it calls, a stand-in saying what it got, none, given)
+        if shutil.which("powershell"):
+            runs.append(("tools/recomplauncher_prepare.ps1",
+                         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
+                         "tools/install_opensmash.ps1", 'Write-Output ("got|" + ($args -join "|"))\n',
+                         "-NoFirmware", "-Firmware"))
+        bash = shutil.which("bash") if sys.platform != "win32" else None
+        if bash:
+            runs.append(("recomplauncher-prepare.sh", [bash], "install-opensmash.sh",
+                         'printf "got"; printf "|%s" "$@"; echo\n', "--no-firmware", "--firmware"))
+        if not runs:
+            self.skipTest("neither PowerShell nor bash")
+        for script, run, installer, stand_in, none, given in runs:
+            with tempfile.TemporaryDirectory() as tmp:
+                pathlib.Path(tmp, "tools").mkdir()
+                shutil.copy(ROOT / script, pathlib.Path(tmp, script))
+                pathlib.Path(tmp, installer).write_bytes(stand_in.encode("ascii"))
+                run = run + [str(pathlib.Path(tmp, script)), "-Game", "g", "-ProdKeys", "k", "-Firmware"]
+                for more, folder in ((["my firmware"], "my firmware"), ([], None), (["-Hdr"], None)):
+                    with self.subTest(script=script, more=more):
+                        done = subprocess.run(run + more + ["-DryRun"], cwd=tmp, capture_output=True, text=True,
+                                              timeout=120, stdin=subprocess.DEVNULL)
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        got = next(line for line in done.stderr.splitlines() if line.startswith("got|")).split("|")
+                        if folder:
+                            self.assertEqual(got[got.index(given) + 1], folder)
+                            self.assertNotIn(none, got)
+                        else:
+                            self.assertIn(none, got)
+                            self.assertNotIn(given, got)
 
     def test_licence_is_never_ticked_for_the_player(self):
         option = self.data["prepare"]["options"][0]

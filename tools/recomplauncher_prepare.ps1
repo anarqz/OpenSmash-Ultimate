@@ -15,6 +15,9 @@ The folder with the game's files (the game, its 13.0.5 update, DLC), RecompLaunc
 .PARAMETER ProdKeys
 .PARAMETER TitleKeys
 The prod.keys and title.keys files the player picked for this game in RecompLauncher, or a folder holding both.
+.PARAMETER Firmware
+Optional: the folder with the console firmware's .nca files, for its own fonts (Chinese, Japanese and Korean text).
+Without it (the launcher keeps the bare flag) the game uses the open fonts: -NoFirmware.
 .PARAMETER AcceptLicense
 The player ticked Microsoft's license terms for the C runtime and Windows SDK in RecompLauncher (the compiler download
 needs them; RecompLauncher never ticks it for the player).
@@ -27,15 +30,15 @@ Say what would run, run nothing (tests).
 
 .NOTES
 Without -Game's folder (the launcher's rebuild after an update: recomplauncher.json "keeps_copy" leaves out the paths
-and keeps the bare -Game, -ProdKeys and -TitleKeys) it builds from what dump\ already holds from the game files
+and keeps the bare -Game, -ProdKeys, -TitleKeys and -Firmware) it builds from what dump\ already holds from the game files
 (install_opensmash.ps1 -BuildAfterUpdate). The arguments are read here, not by a param block, since a flag may come
 without its value.
 #>
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 
-$Game = ''; $ProdKeys = ''; $TitleKeys = ''; $AcceptLicense = $false; $Hdr = $false; $DryRun = $false
-$flags = @('-Game', '-ProdKeys', '-TitleKeys', '-AcceptLicense', '-Hdr', '-DryRun')
+$Game = ''; $ProdKeys = ''; $TitleKeys = ''; $Firmware = ''; $AcceptLicense = $false; $Hdr = $false; $DryRun = $false
+$flags = @('-Game', '-ProdKeys', '-TitleKeys', '-Firmware', '-AcceptLicense', '-Hdr', '-DryRun')
 for ($i = 0; $i -lt $args.Count; $i++) {
     $arg = [string]$args[$i]
     # (a flag's value, unless the launcher left it out: then the next is a flag, or there is none)
@@ -45,6 +48,7 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         '-Game' { if ($null -ne $value) { $Game = $value; $i++ } }
         '-ProdKeys' { if ($null -ne $value) { $ProdKeys = $value; $i++ } }
         '-TitleKeys' { if ($null -ne $value) { $TitleKeys = $value; $i++ } }
+        '-Firmware' { if ($null -ne $value) { $Firmware = $value; $i++ } }
         '-AcceptLicense' { $AcceptLicense = $true }
         '-Hdr' { $Hdr = $true }
         '-DryRun' { $DryRun = $true }
@@ -84,7 +88,10 @@ if ($ProdKeys -and (Test-Path -LiteralPath $ProdKeys -PathType Leaf)) {
 
 $install = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Root 'tools\install_opensmash.ps1'))
 if ($rebuild) { $install += @('-NoWizard', '-BuildAfterUpdate') }
-else { $install += @('-NoWizard', '-NoUpdate', '-Game', $Game, '-Keys', $keys, '-NoFirmware') }
+else {
+    $install += @('-NoWizard', '-NoUpdate', '-Game', $Game, '-Keys', $keys)
+    if ($Firmware) { $install += @('-Firmware', $Firmware) } else { $install += '-NoFirmware' }
+}
 if ($AcceptLicense) { $install += '-AcceptLicense' }
 if ($DryRun) { $install += '-DryRun' }
 

@@ -192,6 +192,18 @@
             ]
           }
         ]
+      },
+      {
+        "id": "firmware",
+        "label": "Your Switch's firmware: the folder with its .nca files (optional, for Chinese, Japanese and Korean text)",
+        "help": "The game takes your console's own fonts from it. Without it the game uses open fonts, with no Chinese, Japanese or Korean text. Fights are the same.",
+        "role": "other",
+        "optional": true,
+        "formats": [
+          {
+            "type": "folder"
+          }
+        ]
       }
     ],
     "prepare": {
@@ -206,7 +218,9 @@
         "-ProdKeys",
         "{input:prodkeys}",
         "-TitleKeys",
-        "{input:titlekeys}"
+        "{input:titlekeys}",
+        "-Firmware",
+        "{input:firmware}"
       ],
       "options": [
         {
