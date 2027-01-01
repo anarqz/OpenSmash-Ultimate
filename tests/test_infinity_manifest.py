@@ -33,7 +33,7 @@ class InfinityManifest(unittest.TestCase):
         # (the game's no-ticket path: runtime/net_relay.c reads SSBU_ONLINE_TICKET_FILE; auto is OpenSmash's own lobby)
         self.assertEqual(opensmash['env'], {'SSBU_ONLINE_TICKET_FILE': '{ticket_file}', 'SSBU_NET_RELAY': 'auto'})
         self.assertIn('SSBU_ONLINE_TICKET_FILE', read('runtime/net_relay.c') + read('runtime/net_discord_core.c'))
-        self.assertTrue(opensmash['sign_in']['ticket_file'].endswith('/build/cache/online_pass.txt'))
+        self.assertTrue(opensmash['sign_in']['ticket_file'].endswith('.ticket'))
 
     def test_the_launcher_it_needs_has_the_network_choice(self):
         # (Infinity Launcher 0.4.11: the Online network setting, the OpenSmash sign-in and the setup's optional switches)

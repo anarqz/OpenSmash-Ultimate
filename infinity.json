@@ -61,7 +61,7 @@
           "sign_out": "https://gnufjvqwynxmudpgrded.supabase.co/auth/v1/logout?scope=local",
           "ticket": "https://gnufjvqwynxmudpgrded.supabase.co/rest/v1/rpc/lobby_ticket",
           "ticket_format": "{account}|{name}|{expires}|{issued}.{signature}",
-          "ticket_file": "{install}/build/cache/online_pass.txt",
+          "ticket_file": "{install}/build/cache/online.ticket",
           "headers": {
             "apikey": "sb_publishable_v5DkzLiVBpTnDMy6BdpI7A_rqZSSQWz"
           }
